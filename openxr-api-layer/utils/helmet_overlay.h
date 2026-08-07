@@ -57,6 +57,14 @@ namespace openxr_api_layer {
         bool enabled = false;
         std::string imageRelativePath = "helmet-F1_medium.png";
 
+        // Optional stereoscopic mode. When enabled, the layer creates
+        // two static swapchains and submits one quad to each eye. The
+        // legacy `image` field remains the mono fallback when this is
+        // false, so existing settings files behave exactly as before.
+        bool stereoEnabled = false;
+        std::string leftImageRelativePath = "helmet_stereo_left.png";
+        std::string rightImageRelativePath = "helmet_stereo_right.png";
+
         // distance_m: distance from the eye to the quad's plane, in
         // meters. Controls the depth-feel (stereo disparity) — at
         // 0.15 m the helmet feels glued to your face, at 0.5 m it
@@ -130,14 +138,13 @@ namespace openxr_api_layer {
         // invalid. Always safe to call, even if initialize() returned false.
         void shutdown();
 
-        // Called from xrEndFrame. If the overlay is armed, renders the
-        // visor into its swapchain and writes a pointer to a
-        // XrCompositionLayerQuad (owned by *this*, stable until the next
-        // appendLayer() call) into *outLayer. Returns false if the overlay
-        // is not armed or could not produce a layer this frame, in which
-        // case *outLayer is left untouched.
-        bool appendLayer(XrTime displayTime,
-                         const XrCompositionLayerBaseHeader** outLayer);
+        // Called from xrEndFrame. Writes up to `capacity` stable layer
+        // pointers into outLayers and returns the number produced.
+        // Mono mode returns one BOTH-eye quad. Stereo mode returns two
+        // quads: LEFT first, RIGHT second.
+        uint32_t appendLayers(XrTime displayTime,
+                              const XrCompositionLayerBaseHeader** outLayers,
+                              uint32_t capacity);
 
         // Apply a live-edit reload of settings.json. Only fields safe
         // to change without rebuilding swapchain/textures are honoured:
@@ -164,8 +171,15 @@ namespace openxr_api_layer {
         // sets up the XrSwapchain + the staging texture (with the
         // brightness multiplier baked in); tryInitQuad() then builds
         // the XrCompositionLayerQuad on top of those.
-        bool createSwapchainFromPng(const uint8_t* pngPixels, int pngWidth, int pngHeight);
-        bool tryInitQuad(int pngWidth, int pngHeight);
+        bool createSwapchainFromPng(const uint8_t* pngPixels,
+                                    int pngWidth,
+                                    int pngHeight,
+                                    XrSwapchain* outSwapchain);
+        bool tryInitQuad(XrSwapchain swapchain,
+                         int pngWidth,
+                         int pngHeight,
+                         XrEyeVisibility eyeVisibility,
+                         XrCompositionLayerQuad* outLayer);
 
         struct Impl;
         std::unique_ptr<Impl> m_impl;

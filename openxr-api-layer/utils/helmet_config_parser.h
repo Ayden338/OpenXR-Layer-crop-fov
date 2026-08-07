@@ -81,6 +81,7 @@ namespace openxr_api_layer {
         };
 
         hc.enabled = readBool("enabled", false);
+        hc.stereoEnabled = readBool("stereo_enabled", false);
         hc.distance_m = readFloat("distance_m", 0.5f);
 
         // Clamp the angular FOV to a sane range. Below ~10° the quad
@@ -101,6 +102,12 @@ namespace openxr_api_layer {
 
         if (ho.HasMember("image") && ho["image"].IsString()) {
             hc.imageRelativePath = ho["image"].GetString();
+        }
+        if (ho.HasMember("left_image") && ho["left_image"].IsString()) {
+            hc.leftImageRelativePath = ho["left_image"].GetString();
+        }
+        if (ho.HasMember("right_image") && ho["right_image"].IsString()) {
+            hc.rightImageRelativePath = ho["right_image"].GetString();
         }
 
         return hc;

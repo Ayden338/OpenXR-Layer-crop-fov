@@ -432,11 +432,20 @@ namespace openxr_api_layer {
 
         const HelmetOverlayConfig hc = openxr_api_layer::parseHelmetConfig(fileContent);
 
-        Log(fmt::format(
-            "Helmet overlay config: enabled={}, distance={:.2f}m, fov={:.0f}°, "
-            "v_offset={:+.1f}°, brightness={:.2f}, image={}\n",
-            hc.enabled, hc.distance_m, hc.horizontal_fov_deg,
-            hc.vertical_offset_deg, hc.brightness, hc.imageRelativePath));
+        if (hc.stereoEnabled) {
+            Log(fmt::format(
+                "Helmet overlay config: enabled={}, STEREO=true, distance={:.2f}m, "
+                "fov={:.0f}°, v_offset={:+.1f}°, brightness={:.2f}, left={}, right={}\n",
+                hc.enabled, hc.distance_m, hc.horizontal_fov_deg,
+                hc.vertical_offset_deg, hc.brightness,
+                hc.leftImageRelativePath, hc.rightImageRelativePath));
+        } else {
+            Log(fmt::format(
+                "Helmet overlay config: enabled={}, STEREO=false, distance={:.2f}m, "
+                "fov={:.0f}°, v_offset={:+.1f}°, brightness={:.2f}, image={}\n",
+                hc.enabled, hc.distance_m, hc.horizontal_fov_deg,
+                hc.vertical_offset_deg, hc.brightness, hc.imageRelativePath));
+        }
 
         return hc;
     }
@@ -682,11 +691,13 @@ namespace openxr_api_layer {
                 return XR_ERROR_VALIDATION_FAILURE;
             }
 
-            const XrCompositionLayerBaseHeader* helmetLayer = nullptr;
-            const bool haveHelmet =
-                !m_bypassApiLayer && m_helmetOverlay.isArmed() &&
-                m_helmetOverlay.appendLayer(frameEndInfo->displayTime, &helmetLayer) &&
-                helmetLayer != nullptr;
+            const XrCompositionLayerBaseHeader* helmetLayers[2] = {nullptr, nullptr};
+            const uint32_t helmetLayerCount =
+                (!m_bypassApiLayer && m_helmetOverlay.isArmed())
+                    ? m_helmetOverlay.appendLayers(
+                          frameEndInfo->displayTime, helmetLayers, 2)
+                    : 0u;
+            const bool haveHelmet = helmetLayerCount > 0;
 
             // Detect upstream-corrupt layers that would otherwise force the
             // runtime to fail the WHOLE submission with
@@ -727,7 +738,7 @@ namespace openxr_api_layer {
             // composition is back-to-front, so the helmet last puts it in
             // front of everything the game submitted.
             std::vector<const XrCompositionLayerBaseHeader*> patched;
-            patched.reserve(frameEndInfo->layerCount + 1u);
+            patched.reserve(frameEndInfo->layerCount + helmetLayerCount);
             for (uint32_t i = 0; i < frameEndInfo->layerCount; ++i) {
                 const auto* layer = frameEndInfo->layers ? frameEndInfo->layers[i] : nullptr;
                 if (isQuadRectInvalid(layer)) {
@@ -748,7 +759,11 @@ namespace openxr_api_layer {
                 }
                 patched.push_back(layer);
             }
-            if (haveHelmet) patched.push_back(helmetLayer);
+            if (haveHelmet) {
+                for (uint32_t i = 0; i < helmetLayerCount; ++i) {
+                    if (helmetLayers[i]) patched.push_back(helmetLayers[i]);
+                }
+            }
 
             XrFrameEndInfo patchedInfo = *frameEndInfo;
             patchedInfo.layerCount = static_cast<uint32_t>(patched.size());
