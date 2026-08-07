@@ -135,6 +135,7 @@ namespace openxr_api_layer {
     enum class HelmetOverlayMode {
         Disabled,
         Quad,
+        StereoProjection,
     };
 
     struct HelmetOverlay::Impl {
@@ -165,12 +166,16 @@ namespace openxr_api_layer {
         ComPtr<ID3D11On12Device> d3d11on12;
         bool isD3D12Host = false;
 
-        // Composition layer kept stable between appendLayer() calls so
-        // the pointer we hand back to layer.cpp remains valid through
-        // xrEndFrame.
-        XrCompositionLayerQuad quadLayer{};       // mono or LEFT
-        XrCompositionLayerQuad rightQuadLayer{};  // RIGHT in stereo mode
+        // Composition objects stay stable through xrEndFrame.
+        // Mono mode uses quadLayer. Stereo mode uses one projection layer
+        // with two ordered projection views (view 0 = left, view 1 = right).
+        XrCompositionLayerQuad quadLayer{};
+        XrCompositionLayerProjection projectionLayer{};
+        XrCompositionLayerProjectionView projectionViews[2]{};
         bool stereoActive = false;
+        bool projectionViewsValid = false;
+        int stereoPngWidth = 0;
+        int stereoPngHeight = 0;
 
         // PNG aspect ratio captured at init so live-edit can recompute
         // the quad height when the user changes horizontal_fov_deg or
@@ -356,7 +361,7 @@ namespace openxr_api_layer {
         // ---- Locate + load helmet PNG(s). ---------------------------
         // Mono mode preserves the original single-image behaviour.
         // Stereo mode resolves and uploads two same-sized PNGs and assigns
-        // them to eye-specific composition quads.
+        // them to the ordered left/right views of one projection layer.
         const auto resolvePng = [&](const std::string& relativePath) -> std::filesystem::path {
             for (const auto& dir : helmetsSearchDirs) {
                 std::error_code ec;
@@ -423,22 +428,18 @@ namespace openxr_api_layer {
 
             if (!createSwapchainFromPng(leftPixels.p, leftW, leftH, &m_impl->swapchain) ||
                 !createSwapchainFromPng(rightPixels.p, rightW, rightH, &m_impl->rightSwapchain) ||
-                !tryInitQuad(m_impl->swapchain, leftW, leftH,
-                             XR_EYE_VISIBILITY_LEFT, &m_impl->quadLayer) ||
-                !tryInitQuad(m_impl->rightSwapchain, rightW, rightH,
-                             XR_EYE_VISIBILITY_RIGHT, &m_impl->rightQuadLayer)) {
-                Log("HelmetOverlay: stereo quad init failed, staying inert\n");
+                !tryInitStereoProjection(leftW, leftH)) {
+                Log("HelmetOverlay: stereo projection init failed, staying inert\n");
                 return false;
             }
 
             m_impl->stereoActive = true;
-            m_impl->mode = HelmetOverlayMode::Quad;
+            m_impl->mode = HelmetOverlayMode::StereoProjection;
             Log(fmt::format(
-                "HelmetOverlay: armed STEREO. distance={:.2f}m, size={:.2f}x{:.2f}m, "
-                "left='{}', right='{}'\n",
-                config.distance_m,
-                m_impl->quadLayer.size.width,
-                m_impl->quadLayer.size.height,
+                "HelmetOverlay: armed STEREO PROJECTION. fov={:.0f} deg, "
+                "v_offset={:+.1f} deg, left='{}', right='{}'\n",
+                config.horizontal_fov_deg,
+                config.vertical_offset_deg,
                 config.leftImageRelativePath,
                 config.rightImageRelativePath));
             return true;
@@ -694,6 +695,100 @@ namespace openxr_api_layer {
         return true;
     }
 
+    // --- Stereo projection backend. ------------------------------------
+    // One projection layer contains exactly two ordered views. The runtime
+    // therefore routes view[0] to the left display and view[1] to the right
+    // display as part of normal stereo projection composition, without
+    // depending on XrCompositionLayerQuad::eyeVisibility.
+    bool HelmetOverlay::tryInitStereoProjection(int pngWidth, int pngHeight) {
+        if (m_impl->swapchain == XR_NULL_HANDLE ||
+            m_impl->rightSwapchain == XR_NULL_HANDLE ||
+            pngWidth <= 0 || pngHeight <= 0) {
+            return false;
+        }
+
+        m_impl->stereoPngWidth = pngWidth;
+        m_impl->stereoPngHeight = pngHeight;
+        m_impl->projectionViewsValid = false;
+
+        m_impl->projectionLayer = {};
+        m_impl->projectionLayer.type = XR_TYPE_COMPOSITION_LAYER_PROJECTION;
+        m_impl->projectionLayer.next = nullptr;
+        m_impl->projectionLayer.layerFlags =
+            XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+        m_impl->projectionLayer.space = m_impl->viewSpace;
+        m_impl->projectionLayer.viewCount = 2;
+        m_impl->projectionLayer.views = m_impl->projectionViews;
+
+        for (uint32_t i = 0; i < 2; ++i) {
+            auto& pv = m_impl->projectionViews[i];
+            pv = {};
+            pv.type = XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW;
+            pv.next = nullptr;
+            pv.pose.orientation = {0.0f, 0.0f, 0.0f, 1.0f};
+            pv.pose.position = {0.0f, 0.0f, 0.0f};
+            pv.subImage.swapchain =
+                (i == 0) ? m_impl->swapchain : m_impl->rightSwapchain;
+            pv.subImage.imageRect.offset = {0, 0};
+            pv.subImage.imageRect.extent = {pngWidth, pngHeight};
+            pv.subImage.imageArrayIndex = 0;
+        }
+
+        updateStereoProjectionFov();
+        return true;
+    }
+
+    void HelmetOverlay::updateStereoProjectionFov() {
+        if (!m_impl || m_impl->stereoPngWidth <= 0 ||
+            m_impl->stereoPngHeight <= 0) {
+            return;
+        }
+
+        constexpr float kPi = 3.14159265358979323846f;
+        const float halfH =
+            m_impl->config.horizontal_fov_deg * 0.5f * kPi / 180.0f;
+        const float tanHalfH = std::tan(halfH);
+        const float aspect =
+            static_cast<float>(m_impl->stereoPngHeight) /
+            static_cast<float>(m_impl->stereoPngWidth);
+        const float halfVTan = tanHalfH * aspect;
+        const float centerVTan =
+            std::tan(m_impl->config.vertical_offset_deg * kPi / 180.0f);
+
+        XrFovf fov{};
+        fov.angleLeft = -halfH;
+        fov.angleRight = halfH;
+        fov.angleUp = std::atan(centerVTan + halfVTan);
+        fov.angleDown = std::atan(centerVTan - halfVTan);
+
+        m_impl->projectionViews[0].fov = fov;
+        m_impl->projectionViews[1].fov = fov;
+    }
+
+    bool HelmetOverlay::updateStereoProjectionViews(
+        const XrView* views, uint32_t viewCount) {
+        if (!m_impl ||
+            m_impl->mode != HelmetOverlayMode::StereoProjection ||
+            !views || viewCount != 2) {
+            return false;
+        }
+
+        m_impl->projectionViews[0].pose = views[0].pose;
+        m_impl->projectionViews[1].pose = views[1].pose;
+        updateStereoProjectionFov();
+        m_impl->projectionViewsValid = true;
+        return true;
+    }
+
+    bool HelmetOverlay::usesStereoProjection() const {
+        return m_impl &&
+               m_impl->mode == HelmetOverlayMode::StereoProjection;
+    }
+
+    XrSpace HelmetOverlay::getViewSpace() const {
+        return m_impl ? m_impl->viewSpace : XR_NULL_HANDLE;
+    }
+
     // --- Per-frame entry point. -----------------------------------------
 
     uint32_t HelmetOverlay::appendLayers(
@@ -703,19 +798,16 @@ namespace openxr_api_layer {
         if (!m_impl || !outLayers || capacity == 0) return 0;
         if (m_impl->mode == HelmetOverlayMode::Disabled) return 0;
 
-        if (m_impl->stereoActive) {
-            if (capacity < 2 ||
+        if (m_impl->mode == HelmetOverlayMode::StereoProjection) {
+            if (!m_impl->projectionViewsValid ||
                 m_impl->swapchain == XR_NULL_HANDLE ||
                 m_impl->rightSwapchain == XR_NULL_HANDLE) {
                 return 0;
             }
             outLayers[0] =
                 reinterpret_cast<const XrCompositionLayerBaseHeader*>(
-                    &m_impl->quadLayer);
-            outLayers[1] =
-                reinterpret_cast<const XrCompositionLayerBaseHeader*>(
-                    &m_impl->rightQuadLayer);
-            return 2;
+                    &m_impl->projectionLayer);
+            return 1;
         }
 
         if (m_impl->swapchain == XR_NULL_HANDLE) return 0;
@@ -727,7 +819,7 @@ namespace openxr_api_layer {
 
     void HelmetOverlay::updateLiveTunables(
         const HelmetOverlayConfig& newConfig) {
-        if (!m_impl || m_impl->mode != HelmetOverlayMode::Quad) return;
+        if (!m_impl || m_impl->mode == HelmetOverlayMode::Disabled) return;
 
         const bool sameDistance =
             std::abs(m_impl->config.distance_m - newConfig.distance_m) < 1e-4f;
@@ -743,6 +835,16 @@ namespace openxr_api_layer {
         m_impl->config.horizontal_fov_deg = newConfig.horizontal_fov_deg;
         m_impl->config.vertical_offset_deg = newConfig.vertical_offset_deg;
 
+        if (m_impl->mode == HelmetOverlayMode::StereoProjection) {
+            updateStereoProjectionFov();
+            Log(fmt::format(
+                "HelmetOverlay: live-tuned STEREO PROJECTION fov={:.0f} deg, "
+                "v_offset={:+.1f} deg (distance_m ignored in projection mode)\\n",
+                newConfig.horizontal_fov_deg,
+                newConfig.vertical_offset_deg));
+            return;
+        }
+
         constexpr float kPi = 3.14159265358979323846f;
         const float halfFov =
             newConfig.horizontal_fov_deg * 0.5f * kPi / 180.0f;
@@ -753,24 +855,18 @@ namespace openxr_api_layer {
             newConfig.distance_m *
             std::tan(newConfig.vertical_offset_deg * kPi / 180.0f);
 
-        const auto updateQuad = [&](XrCompositionLayerQuad& quad) {
-            quad.pose.position = {0.0f, vOffsetY, -newConfig.distance_m};
-            quad.size = {quadW, quadH};
-        };
-        updateQuad(m_impl->quadLayer);
-        if (m_impl->stereoActive) {
-            updateQuad(m_impl->rightQuadLayer);
-        }
+        m_impl->quadLayer.pose.position =
+            {0.0f, vOffsetY, -newConfig.distance_m};
+        m_impl->quadLayer.size = {quadW, quadH};
 
         Log(fmt::format(
-            "HelmetOverlay: live-tuned distance={:.2f}m, fov={:.0f}°, "
-            "v_offset={:+.1f}°, size={:.2f}x{:.2f}m{}\n",
+            "HelmetOverlay: live-tuned distance={:.2f}m, fov={:.0f} deg, "
+            "v_offset={:+.1f} deg, size={:.2f}x{:.2f}m\\n",
             newConfig.distance_m,
             newConfig.horizontal_fov_deg,
             newConfig.vertical_offset_deg,
             quadW,
-            quadH,
-            m_impl->stereoActive ? " [stereo]" : ""));
+            quadH));
     }
 
     void HelmetOverlay::shutdown() {
@@ -795,6 +891,9 @@ namespace openxr_api_layer {
         m_impl->device.Reset();
         m_impl->isD3D12Host = false;
         m_impl->stereoActive = false;
+        m_impl->projectionViewsValid = false;
+        m_impl->stereoPngWidth = 0;
+        m_impl->stereoPngHeight = 0;
         m_impl->session = XR_NULL_HANDLE;
         m_impl->api = nullptr;
         m_impl->mode = HelmetOverlayMode::Disabled;

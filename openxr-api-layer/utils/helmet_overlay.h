@@ -58,9 +58,11 @@ namespace openxr_api_layer {
         std::string imageRelativePath = "helmet-F1_medium.png";
 
         // Optional stereoscopic mode. When enabled, the layer creates
-        // two static swapchains and submits one quad to each eye. The
-        // legacy `image` field remains the mono fallback when this is
-        // false, so existing settings files behave exactly as before.
+        // two static swapchains and submits them as the two ordered views
+        // of one XrCompositionLayerProjection. This avoids relying on
+        // XrCompositionLayerQuad::eyeVisibility, which some runtimes do
+        // not route reliably. The legacy `image` field remains the mono
+        // fallback when this is false.
         bool stereoEnabled = false;
         std::string leftImageRelativePath = "helmet_stereo_left.png";
         std::string rightImageRelativePath = "helmet_stereo_right.png";
@@ -140,8 +142,8 @@ namespace openxr_api_layer {
 
         // Called from xrEndFrame. Writes up to `capacity` stable layer
         // pointers into outLayers and returns the number produced.
-        // Mono mode returns one BOTH-eye quad. Stereo mode returns two
-        // quads: LEFT first, RIGHT second.
+        // Mono mode returns one BOTH-eye quad. Stereo mode returns one
+        // XrCompositionLayerProjection containing two ordered views.
         uint32_t appendLayers(XrTime displayTime,
                               const XrCompositionLayerBaseHeader** outLayers,
                               uint32_t capacity);
@@ -162,6 +164,14 @@ namespace openxr_api_layer {
         // No-op if the overlay is not armed.
         void updateLiveTunables(const HelmetOverlayConfig& newConfig);
 
+        // Stereo projection needs eye poses in the same VIEW reference
+        // space used by the composition layer. layer.cpp obtains those
+        // directly from the downstream runtime at xrEndFrame and supplies
+        // them here before appendLayers().
+        bool updateStereoProjectionViews(const XrView* views, uint32_t viewCount);
+        bool usesStereoProjection() const;
+        XrSpace getViewSpace() const;
+
         bool isArmed() const;
 
     private:
@@ -180,6 +190,8 @@ namespace openxr_api_layer {
                          int pngHeight,
                          XrEyeVisibility eyeVisibility,
                          XrCompositionLayerQuad* outLayer);
+        bool tryInitStereoProjection(int pngWidth, int pngHeight);
+        void updateStereoProjectionFov();
 
         struct Impl;
         std::unique_ptr<Impl> m_impl;

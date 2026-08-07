@@ -691,6 +691,43 @@ namespace openxr_api_layer {
                 return XR_ERROR_VALIDATION_FAILURE;
             }
 
+            // Stereo projection needs the two runtime eye poses relative
+            // to the same VIEW space used by the helmet composition layer.
+            // Use the base-class dispatch explicitly so this extra locate
+            // bypasses our crop override and receives the runtime's raw poses.
+            if (!m_bypassApiLayer && m_helmetOverlay.usesStereoProjection()) {
+                const XrSpace overlaySpace = m_helmetOverlay.getViewSpace();
+                if (overlaySpace != XR_NULL_HANDLE) {
+                    XrViewLocateInfo overlayLocateInfo{XR_TYPE_VIEW_LOCATE_INFO};
+                    overlayLocateInfo.viewConfigurationType =
+                        XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+                    overlayLocateInfo.displayTime = frameEndInfo->displayTime;
+                    overlayLocateInfo.space = overlaySpace;
+
+                    XrViewState overlayViewState{XR_TYPE_VIEW_STATE};
+                    XrView overlayViews[2] = {
+                        {XR_TYPE_VIEW},
+                        {XR_TYPE_VIEW},
+                    };
+                    uint32_t overlayViewCount = 0;
+
+                    const XrResult overlayLocateResult =
+                        OpenXrApi::xrLocateViews(
+                            session,
+                            &overlayLocateInfo,
+                            &overlayViewState,
+                            2,
+                            &overlayViewCount,
+                            overlayViews);
+
+                    if (XR_SUCCEEDED(overlayLocateResult) &&
+                        overlayViewCount == 2) {
+                        m_helmetOverlay.updateStereoProjectionViews(
+                            overlayViews, overlayViewCount);
+                    }
+                }
+            }
+
             const XrCompositionLayerBaseHeader* helmetLayers[2] = {nullptr, nullptr};
             const uint32_t helmetLayerCount =
                 (!m_bypassApiLayer && m_helmetOverlay.isArmed())
