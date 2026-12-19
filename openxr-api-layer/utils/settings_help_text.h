@@ -63,6 +63,10 @@ namespace openxr_api_layer {
         "live_edit                 true reloads this file every frame so you\n"
         "                          can tune crop values with the headset on.\n"
         "                          Leave false for normal play.\n"
+        "fancy_crop                Experimental; true adds an alpha-derived triangle\n"
+        "                          visibility mask with the flat helmet only.\n"
+        "                          Requires live_edit=false, stereo_enabled=false,\n"
+        "                          and application mask support. Restart after edits.\n"
         "\n"
         "helmet_overlay (object)\n"
         "  enabled                 true/false. Draw a helmet visor overlay.\n"
@@ -84,3 +88,4 @@ namespace openxr_api_layer {
         "(disable_environment) - see the project README.\n";
 
 } // namespace openxr_api_layer
+

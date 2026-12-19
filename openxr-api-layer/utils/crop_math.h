@@ -82,6 +82,8 @@ namespace openxr_api_layer {
         // frames) to pick up changes without restarting the game. Intended
         // for tuning sessions — leave false in normal use.
         bool liveEdit = false;
+        // Opt-in; requires static mono helmet geometry for the entire session.
+        bool fancyCrop = false;
     };
 
     // Maps a user-facing "crop X percent" value in [0, 50] to a tangent
@@ -290,3 +292,4 @@ namespace openxr_api_layer {
     }
 
 } // namespace openxr_api_layer
+

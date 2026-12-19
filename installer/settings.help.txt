@@ -24,6 +24,10 @@ crop_right_left_percent   % cropped from the RIGHT eye's INNER edge.
 live_edit                 true reloads this file every frame so you
                           can tune crop values with the headset on.
                           Leave false for normal play.
+fancy_crop                Experimental; true adds an alpha-derived triangle
+                          visibility mask with the flat helmet only.
+                          Requires live_edit=false, stereo_enabled=false,
+                          and application mask support. Restart after edits.
 
 helmet_overlay (object)
   enabled                 true/false. Draw a helmet visor overlay.

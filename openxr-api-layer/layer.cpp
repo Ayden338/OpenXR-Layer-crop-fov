@@ -35,6 +35,9 @@
 #include <utils/settings_help_text.h>
 
 #include <rapidjson/document.h>
+#include <array>
+#include <cstring>
+#include <type_traits>
 #include <rapidjson/error/en.h>
 
 namespace openxr_api_layer {
@@ -130,6 +133,7 @@ namespace openxr_api_layer {
             << "  \"crop_left_right_percent\": 0,\n"
             << "  \"crop_right_left_percent\": 0,\n"
             << "  \"live_edit\": false,\n"
+            << "  \"fancy_crop\": false,\n"
             << "  \"helmet_overlay\": {\n"
             << "    \"enabled\": true,\n"
             << "    \"image\": \"helmet-F1_medium.png\",\n"
@@ -401,6 +405,7 @@ namespace openxr_api_layer {
         config.cropTopFactor = clampFactor(topPct);
         config.cropBottomFactor = clampFactor(bottomPct);
         config.liveEdit = liveEdit;
+        config.fancyCrop = readJsonBool(doc, "fancy_crop", false);
 
         Log(fmt::format("Crop config: enabled={}, left={:.1f}, right={:.1f}, "
                          "left_right={:.1f}, right_left={:.1f}, "
@@ -475,6 +480,14 @@ namespace openxr_api_layer {
             XrResult result = m_bypassApiLayer ? m_xrGetInstanceProcAddr(instance, name, function)
                                                : OpenXrApi::xrGetInstanceProcAddr(instance, name, function);
 
+            // Mask hooks are opt-in, only for an extension the app enabled
+            // and the downstream runtime exposes. Do not advertise/force it.
+            if (m_fancyEligible && XR_SUCCEEDED(result) && function && *function) {
+                if (std::strcmp(name,"xrGetVisibilityMaskKHR")==0)
+                    *function=reinterpret_cast<PFN_xrVoidFunction>(&OpenXrLayer::fancyMaskThunk);
+                else if (std::strcmp(name,"xrPollEvent")==0)
+                    *function=reinterpret_cast<PFN_xrVoidFunction>(&OpenXrLayer::fancyPollThunk);
+            }
             TraceLoggingWrite(g_traceProvider, "xrGetInstanceProcAddr", TLPArg(*function, "Function"));
 
             return result;
@@ -544,6 +557,7 @@ namespace openxr_api_layer {
             m_config = openxr_api_layer::loadConfig(m_configFilePath, m_appName);
             m_helmetConfig = openxr_api_layer::loadHelmetConfig(m_configFilePath);
             ++m_configGen;
+            configureFancyCrop(createInfo);
             if (!m_config.enabled) {
                 Log(fmt::format("{} is disabled in {}\n", LayerName, m_configFilePath.string()));
                 m_bypassApiLayer = true;
@@ -641,6 +655,15 @@ namespace openxr_api_layer {
                 TraceLoggingWrite(g_traceProvider, "xrCreateSession", TLXArg(*session, "Session"));
 
                 m_strippedAppLayerLogged = false;  // re-arm one-shot for the new session
+                if (m_fancyEligible) {
+                    std::lock_guard<std::mutex> lock(m_fancyMutex);
+                    m_fancySession=*session;
+                    m_fancyAttempted=false;
+                    m_fancyActive=false;
+                    m_fancyPending=0;
+                    m_fancyChanged={};
+                    m_fancyMasks={};
+                }
 
                 // Arm the helmet overlay. Best-practices: any failure
                 // here must NEVER crash the host; the overlay degrades
@@ -673,6 +696,13 @@ namespace openxr_api_layer {
         XrResult xrDestroySession(XrSession session) override {
             TraceLoggingWrite(g_traceProvider, "xrDestroySession", TLXArg(session, "Session"));
 
+            if(m_fancyEligible) {
+                std::lock_guard<std::mutex> lock(m_fancyMutex);
+                if(session==m_fancySession) {
+                    m_fancyActive=false; m_fancyAttempted=true; m_fancyPending=0;
+                    m_fancyChanged={};m_fancyMasks={};m_fancySession=XR_NULL_HANDLE;
+                }
+            }
             // Release overlay resources BEFORE forwarding: once the runtime
             // destroys the session, its XrSwapchain / XrSpace handles are
             // invalid and calling the destroy PFNs on them would be UB.
@@ -767,6 +797,7 @@ namespace openxr_api_layer {
             // untouched so the original layer array (which may live on
             // the app's stack) is not copied.
             if (!haveHelmet && !anyStrippable) {
+                if(m_fancyActive.load(std::memory_order_relaxed)) disarmFancy("helmet not submitted");
                 return OpenXrApi::xrEndFrame(session, frameEndInfo);
             }
 
@@ -774,8 +805,15 @@ namespace openxr_api_layer {
             // drop the invalid ones, append the helmet if armed. OpenXR
             // composition is back-to-front, so the helmet last puts it in
             // front of everything the game submitted.
-            std::vector<const XrCompositionLayerBaseHeader*> patched;
-            patched.reserve(frameEndInfo->layerCount + helmetLayerCount);
+            // Small-buffer optimization: normal cockpit frames need only a
+            // handful of layers. No heap allocation per frame in that case.
+            using LayerPtr = const XrCompositionLayerBaseHeader*;
+            std::array<LayerPtr,32> localLayers{};
+            std::vector<LayerPtr> overflow;
+            const size_t capacity=size_t(frameEndInfo->layerCount)+helmetLayerCount;
+            LayerPtr* patched=localLayers.data();
+            if(capacity>localLayers.size()){overflow.resize(capacity);patched=overflow.data();}
+            uint32_t patchedCount=0;
             for (uint32_t i = 0; i < frameEndInfo->layerCount; ++i) {
                 const auto* layer = frameEndInfo->layers ? frameEndInfo->layers[i] : nullptr;
                 if (isQuadRectInvalid(layer)) {
@@ -794,19 +832,27 @@ namespace openxr_api_layer {
                     }
                     continue;
                 }
-                patched.push_back(layer);
+                patched[patchedCount++]=layer;
             }
             if (haveHelmet) {
                 for (uint32_t i = 0; i < helmetLayerCount; ++i) {
-                    if (helmetLayers[i]) patched.push_back(helmetLayers[i]);
+                    if (helmetLayers[i]) patched[patchedCount++]=helmetLayers[i];
                 }
             }
 
             XrFrameEndInfo patchedInfo = *frameEndInfo;
-            patchedInfo.layerCount = static_cast<uint32_t>(patched.size());
-            patchedInfo.layers = patched.data();
+            patchedInfo.layerCount = patchedCount;
+            patchedInfo.layers = patched;
 
-            return OpenXrApi::xrEndFrame(session, &patchedInfo);
+            const XrResult submitted=OpenXrApi::xrEndFrame(session, &patchedInfo);
+            if(m_fancyEligible) {
+                if(XR_FAILED(submitted)||!haveHelmet) {
+                    if(m_fancyActive.load(std::memory_order_relaxed)) disarmFancy("overlay submission failed");
+                } else if(!m_fancyAttempted.load(std::memory_order_relaxed)) {
+                    prepareFancy(session,frameEndInfo,helmetLayers[0]);
+                }
+            }
+            return submitted;
         }
 
         // https://www.khronos.org/registry/OpenXR/specs/1.0/html/xrspec.html#xrEnumerateViewConfigurationViews
@@ -899,6 +945,25 @@ namespace openxr_api_layer {
                 session, viewLocateInfo, viewState, viewCapacityInput, viewCountOutput, views);
 
             if (XR_SUCCEEDED(result) && m_config.enabled && views && viewCapacityInput > 0) {
+                // A runtime FOV change invalidates a cached mask. Leave the
+                // original rectangle path alone; ask the app to restore its
+                // native mask and require restart for Fancy Crop.
+                if(m_fancyActive.load(std::memory_order_acquire)&&viewLocateInfo&&
+                   viewLocateInfo->viewConfigurationType==XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO&&
+                   *viewCountOutput==2&&viewCapacityInput>=2) {
+                    std::lock_guard<std::mutex> lock(m_fancyMutex);
+                    if(session==m_fancySession&&m_fancyActive) {
+                        for(unsigned i=0;i<2;++i) {
+                            const auto& a=views[i].fov;const auto& b=m_fancyRawFov[i];
+                            if(std::abs(a.angleLeft-b.angleLeft)>1e-4f||
+                               std::abs(a.angleRight-b.angleRight)>1e-4f||
+                               std::abs(a.angleUp-b.angleUp)>1e-4f||
+                               std::abs(a.angleDown-b.angleDown)>1e-4f) {
+                                disarmFancyLocked("runtime FOV changed");break;
+                            }
+                        }
+                    }
+                }
                 for (uint32_t i = 0; i < *viewCountOutput && i < viewCapacityInput; i++) {
                     const XrFovf origFov = views[i].fov;
 
@@ -952,6 +1017,201 @@ namespace openxr_api_layer {
         }
 
       private:
+        void configureFancyCrop(const XrInstanceCreateInfo* ci) {
+            if(!m_config.fancyCrop||!m_config.enabled) return;
+            if(m_config.liveEdit||!m_helmetConfig.enabled||m_helmetConfig.stereoEnabled) {
+                Log("Fancy Crop unavailable: turn on the flat helmet and turn off live_edit/stereo_enabled; restart\n");
+                return;
+            }
+            bool extension=false;
+            for(uint32_t i=0;i<ci->enabledExtensionCount;++i)
+                if(std::strcmp(ci->enabledExtensionNames[i],XR_KHR_VISIBILITY_MASK_EXTENSION_NAME)==0)extension=true;
+            if(!extension) {Log("Fancy Crop unavailable: application did not enable XR_KHR_visibility_mask\n");return;}
+            auto resolve=[&](const char* name, auto& fn) {
+                PFN_xrVoidFunction p=nullptr;
+                if(XR_FAILED(m_xrGetInstanceProcAddr(GetXrInstance(),name,&p))||!p)return false;
+                fn=reinterpret_cast<std::decay_t<decltype(fn)>>(p);return true;
+            };
+            if(!resolve("xrGetVisibilityMaskKHR",m_fancyMaskFn)||
+               !resolve("xrPollEvent",m_fancyPollFn)||
+               !resolve("xrLocateViews",m_fancyLocateFn)) {
+                Log("Fancy Crop unavailable: missing downstream functions\n");return;
+            }
+            m_fancyEligible=true;
+            m_helmetConfig.captureAlphaForFancyCrop=true;
+            Log("Fancy Crop enabled: waiting for successful flat helmet submission\n");
+        }
+
+        static XrResult XRAPI_CALL fancyMaskThunk(XrSession session,XrViewConfigurationType type,
+                  uint32_t index,XrVisibilityMaskTypeKHR mt,XrVisibilityMaskKHR* mask) {
+            auto* self=static_cast<OpenXrLayer*>(openxr_api_layer::GetInstance());
+            try { return self->fancyMask(session,type,index,mt,mask); }
+            catch(...) { return XR_ERROR_RUNTIME_FAILURE; }
+        }
+
+        static XrResult XRAPI_CALL fancyPollThunk(XrInstance instance,XrEventDataBuffer* event) {
+            auto* self=static_cast<OpenXrLayer*>(openxr_api_layer::GetInstance());
+            try { return self->fancyPoll(instance,event); }
+            catch(...) { return XR_ERROR_RUNTIME_FAILURE; }
+        }
+
+        // Native query + data query, capped before allocating anything.
+        bool readNativeMask(XrSession session,uint32_t eye,XrVisibilityMaskTypeKHR mt,fancy::Mesh& out) {
+            XrVisibilityMaskKHR m{XR_TYPE_VISIBILITY_MASK_KHR};
+            if(XR_FAILED(m_fancyMaskFn(session,XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO,eye,mt,&m))||
+               m.vertexCountOutput>100000||m.indexCountOutput>300000) return false;
+            if(!m.vertexCountOutput&&!m.indexCountOutput)return true;
+            if(!m.vertexCountOutput||!m.indexCountOutput)return false;
+            std::vector<XrVector2f> vertices(m.vertexCountOutput);
+            out.ix.resize(m.indexCountOutput);
+            m.vertexCapacityInput=uint32_t(vertices.size());m.indexCapacityInput=uint32_t(out.ix.size());
+            m.vertices=vertices.data();m.indices=out.ix.data();
+            if(XR_FAILED(m_fancyMaskFn(session,XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO,eye,mt,&m))||
+               m.vertexCountOutput>vertices.size()||m.indexCountOutput>out.ix.size()) return false;
+            out.ix.resize(m.indexCountOutput);out.v.reserve(m.vertexCountOutput);
+            for(uint32_t i=0;i<m.vertexCountOutput;++i)out.v.push_back({vertices[i].x,vertices[i].y});
+            return fancy::valid(out);
+        }
+
+        XrResult fancyMask(XrSession session,XrViewConfigurationType type,uint32_t eye,
+                           XrVisibilityMaskTypeKHR mt,XrVisibilityMaskKHR* mask) {
+            if(!m_fancyMaskFn)return XR_ERROR_FUNCTION_UNSUPPORTED;
+            if(m_fancyActive.load(std::memory_order_acquire)&&mask&&mask->type==XR_TYPE_VISIBILITY_MASK_KHR&&
+               !mask->next&&type==XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO&&eye<2&&
+               (mt==XR_VISIBILITY_MASK_TYPE_HIDDEN_TRIANGLE_MESH_KHR||mt==XR_VISIBILITY_MASK_TYPE_VISIBLE_TRIANGLE_MESH_KHR)) {
+                std::lock_guard<std::mutex> lock(m_fancyMutex);
+                if(m_fancyActive&&session==m_fancySession&&m_fancyChanged[eye]) {
+                    const auto& mesh=m_fancyMasks[eye][mt==XR_VISIBILITY_MASK_TYPE_HIDDEN_TRIANGLE_MESH_KHR?0:1];
+                    mask->vertexCountOutput=uint32_t(mesh.v.size());mask->indexCountOutput=uint32_t(mesh.ix.size());
+                    if(!mask->vertexCapacityInput&&!mask->indexCapacityInput)return XR_SUCCESS;
+                    if(mask->vertexCapacityInput<mesh.v.size()||mask->indexCapacityInput<mesh.ix.size())
+                        return XR_ERROR_SIZE_INSUFFICIENT;
+                    if(!mask->vertices||!mask->indices)return XR_ERROR_VALIDATION_FAILURE;
+                    for(size_t i=0;i<mesh.v.size();++i)mask->vertices[i]={float(mesh.v[i].x),float(mesh.v[i].y)};
+                    std::copy(mesh.ix.begin(),mesh.ix.end(),mask->indices);
+                    if(!m_fancyDelivered){m_fancyDelivered=true;Log("FANCY CROP MESH DELIVERED; application GPU use not guaranteed\n");}
+                    return XR_SUCCESS;
+                }
+            }
+            // Includes native line-loop queries and unmodified eyes.
+            return m_fancyMaskFn(session,type,eye,mt,mask);
+        }
+
+        XrResult fancyPoll(XrInstance instance,XrEventDataBuffer* event) {
+            if(!m_fancyPollFn)return XR_ERROR_FUNCTION_UNSUPPORTED;
+            XrResult result=m_fancyPollFn(instance,event);
+            if(!event)return result;
+            std::lock_guard<std::mutex> lock(m_fancyMutex);
+            if(result==XR_SUCCESS&&event->type==XR_TYPE_EVENT_DATA_VISIBILITY_MASK_CHANGED_KHR) {
+                auto* e=reinterpret_cast<const XrEventDataVisibilityMaskChangedKHR*>(event);
+                if(e->session==m_fancySession&&m_fancyActive)disarmFancyLocked("native visibility mask changed");
+            }
+            if(result==XR_SUCCESS&&event->type==XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) {
+                auto* e=reinterpret_cast<const XrEventDataSessionStateChanged*>(event);
+                if(e->session==m_fancySession&&m_fancyActive&&
+                   (e->state==XR_SESSION_STATE_STOPPING||e->state==XR_SESSION_STATE_LOSS_PENDING||
+                    e->state==XR_SESSION_STATE_EXITING))disarmFancyLocked("session ending");
+            }
+            // Preserve native events; synthetic refreshes only while queue is empty.
+            if(result!=XR_EVENT_UNAVAILABLE||!m_fancyPending)return result;
+            unsigned eye=(m_fancyPending&1)?0:1;
+            m_fancyPending&=~(1u<<eye);
+            XrEventDataVisibilityMaskChangedKHR change{XR_TYPE_EVENT_DATA_VISIBILITY_MASK_CHANGED_KHR};
+            change.session=m_fancySession;change.viewConfigurationType=XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;change.viewIndex=eye;
+            std::memset(event,0,sizeof(*event));std::memcpy(event,&change,sizeof(change));
+            return XR_SUCCESS;
+        }
+
+        void disarmFancyLocked(const char* reason) {
+            if(!m_fancyActive)return;
+            m_fancyActive=false;m_fancyAttempted=true;m_fancyPending=3;
+            Log(fmt::format("Fancy Crop disabled: {}; refreshing native masks. Restart if the game caches a mask.\n",reason));
+        }
+        void disarmFancy(const char* reason) {
+            std::lock_guard<std::mutex> lock(m_fancyMutex);disarmFancyLocked(reason);
+        }
+        static fancy::Rect tangentRect(XrFovf f) {
+            return {std::tan(double(f.angleLeft)),std::tan(double(f.angleRight)),
+                    std::tan(double(f.angleDown)),std::tan(double(f.angleUp))};
+        }
+        void prepareFancy(XrSession session,const XrFrameEndInfo* frame,const XrCompositionLayerBaseHeader* helmet) {
+            // One attempt after the first successful, opaque stereo projection
+            // with the actual submitted flat quad. No steady-state locate,
+            // alpha scan, allocations, GPU probe or extra composition layer.
+            if(!helmet||helmet->type!=XR_TYPE_COMPOSITION_LAYER_QUAD||
+               frame->environmentBlendMode!=XR_ENVIRONMENT_BLEND_MODE_OPAQUE)return;
+            bool stereo=false;
+            for(uint32_t i=0;frame->layers&&i<frame->layerCount;++i) {
+                const auto* layer=frame->layers[i];
+                if(layer&&layer->type==XR_TYPE_COMPOSITION_LAYER_PROJECTION&&
+                   reinterpret_cast<const XrCompositionLayerProjection*>(layer)->viewCount==2)stereo=true;
+            }
+            if(!stereo)return;
+
+            std::lock_guard<std::mutex> lock(m_fancyMutex);
+            if(session!=m_fancySession||m_fancyAttempted)return;
+            const auto* tiles=m_helmetOverlay.getOpaqueTiles();
+            if(!tiles){m_fancyAttempted=true;return;}
+            const auto* quad=reinterpret_cast<const XrCompositionLayerQuad*>(helmet);
+            XrViewLocateInfo li{XR_TYPE_VIEW_LOCATE_INFO};
+            li.viewConfigurationType=XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+            li.displayTime=frame->displayTime;li.space=quad->space;
+            XrViewState state{XR_TYPE_VIEW_STATE};XrView views[2]={{XR_TYPE_VIEW},{XR_TYPE_VIEW}};
+            uint32_t count=0;
+            if(XR_FAILED(m_fancyLocateFn(session,&li,&state,2,&count,views))||count!=2||
+               (state.viewStateFlags&(XR_VIEW_STATE_POSITION_VALID_BIT|XR_VIEW_STATE_ORIENTATION_VALID_BIT))!=
+               (XR_VIEW_STATE_POSITION_VALID_BIT|XR_VIEW_STATE_ORIENTATION_VALID_BIT))return;
+            m_fancyAttempted=true;
+            try {
+                fancy::Quad q{quad->pose.position.x,quad->pose.position.y,quad->pose.position.z,quad->size.width,quad->size.height};
+                for(unsigned eye=0;eye<2;++eye) {
+                    const auto& v=views[eye];const auto& pos=v.pose.position;const auto& rot=v.pose.orientation;
+                    fancy::Eye e{{pos.x,pos.y,pos.z},{rot.x,rot.y,rot.z,rot.w}};
+                    auto raw=tangentRect(v.fov);
+                    auto cropped=tangentRect(narrowFov(v.fov,m_config,int(eye)));
+                    if(!fancy::valid(raw)||!fancy::valid(cropped))continue;
+                    auto plan=fancy::build(e,q,*tiles,cropped);
+                    if(plan.hidden.empty()||plan.hiddenFraction<=0||plan.hiddenFraction>=.95)continue;
+                    fancy::Mesh hidden,visible;
+                    if(!readNativeMask(session,eye,XR_VISIBILITY_MASK_TYPE_HIDDEN_TRIANGLE_MESH_KHR,hidden)||
+                       !readNativeMask(session,eye,XR_VISIBILITY_MASK_TYPE_VISIBLE_TRIANGLE_MESH_KHR,visible))continue;
+                    if(visible.ix.empty()) {
+                        if(!hidden.ix.empty())continue;
+                        visible=fancy::rectangle(raw);
+                    }
+                    auto extra=fancy::intersect(visible,plan.hidden);
+                    auto kept=fancy::intersect(visible,plan.visible);
+                    if(extra.ix.empty()||kept.ix.empty()||!fancy::valid(kept)||!fancy::append(hidden,extra))continue;
+                    m_fancyMasks[eye][0]=std::move(hidden);m_fancyMasks[eye][1]=std::move(kept);
+                    m_fancyRawFov[eye]=v.fov;m_fancyChanged[eye]=true;m_fancyPending|=1u<<eye;
+                    Log(fmt::format("Fancy Crop eye {}: {:.2f}% additional retained-rectangle area (geometric potential)\n",eye,plan.hiddenFraction*100));
+                }
+                if(m_fancyPending) {
+                    // Record both raw FOVs even where only one eye gained hidden area.
+                    m_fancyRawFov={views[0].fov,views[1].fov};
+                    m_fancyDelivered=false;
+                    m_fancyActive.store(true,std::memory_order_release);
+                    Log("FANCY CROP READY: requesting visibility mask refresh\n");
+                } else Log("Fancy Crop: no safe additional triangle mask; native masks unchanged\n");
+            } catch(...) {
+                m_fancyPending=0;m_fancyChanged={};m_fancyMasks={};
+                Log("Fancy Crop: planning failed; native masks unchanged\n");
+            }
+        }
+
+        bool m_fancyEligible=false;
+        std::atomic<bool> m_fancyAttempted{false},m_fancyActive{false};
+        std::mutex m_fancyMutex;
+        XrSession m_fancySession=XR_NULL_HANDLE;
+        PFN_xrGetVisibilityMaskKHR m_fancyMaskFn=nullptr;
+        PFN_xrPollEvent m_fancyPollFn=nullptr;
+        PFN_xrLocateViews m_fancyLocateFn=nullptr;
+        std::array<XrFovf,2> m_fancyRawFov{};
+        std::array<bool,2> m_fancyChanged{};
+        std::array<std::array<fancy::Mesh,2>,2> m_fancyMasks{};
+        uint32_t m_fancyPending=0;
+        bool m_fancyDelivered=false;
+
         bool isSystemHandled(XrSystemId systemId) const {
             return systemId == m_systemId;
         }
@@ -1144,3 +1404,4 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
     }
     return TRUE;
 }
+

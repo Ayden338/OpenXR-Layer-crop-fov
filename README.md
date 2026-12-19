@@ -171,6 +171,7 @@ underscores — `Le Mans Ultimate` → `le_mans_ultimate_settings.json`,
   "crop_left_right_percent": 0,
   "crop_right_left_percent": 0,
   "live_edit": false,
+  "fancy_crop": false,
   "helmet_overlay": {
     "enabled": true,
     "image": "helmet-F1_medium.png",
@@ -235,6 +236,49 @@ Bottom line: leaving `live_edit` on is fine for day-to-day driving
 if you want the option to tweak mid-session. Flip it to `false` for
 benchmarking, replays, or any session where you've already settled
 on your numbers and don't want any extra threads in the process.
+
+## Fancy Crop (experimental, optional)
+
+This fork adds precision cropping **without adding extra helmet layers or
+lighting**. Your existing rectangular crop and flat PNG remain unchanged.
+When enabled, the layer identifies fully opaque helmet regions inside each
+eye's existing cropped view and combines their triangles with the runtime's
+native hidden/visible visibility meshes. No custom game shaders, texture
+readbacks, or per-frame helmet uploads.
+
+To test, add the following **top-level** keys to your existing per-game
+settings JSON (keep your other settings):
+
+```json
+"fancy_crop": true,
+"live_edit": false
+```
+
+Keep `helmet_overlay.enabled` true and `helmet_overlay.stereo_enabled`
+false (the original single flat quad). Restart the game after changing
+geometry, PNG, IPD, or crop settings. The feature defaults to false so
+existing users retain exactly the previous crop behavior. Do not combine
+with Helmet3D, Adaptive FOV, or another FOV-modifying layer.
+
+The app must already enable `XR_KHR_visibility_mask` and use its triangle
+meshes; the layer deliberately does not force the extension. The mask is
+prepared after the first successful opaque stereo frame with the helmet
+submitted. Applications that only query masks on startup, use only
+line-loop masks, or ignore the refresh event may see **no benefit**.
+Native mask changes or a change in runtime FOV disarm the custom mask and
+request a refresh. Restart if you observe exposed holes or instability.
+
+Check the per-game log for `FANCY CROP READY` and
+`FANCY CROP MESH DELIVERED`. Delivery does not prove actual rendering
+savings. The percentage logged is additional geometric area within the
+remaining rectangle, not a GPU-time estimate. Check GPU frame times with
+Fancy Crop off/on at the same visible FOV.
+
+This update also avoids the usual per-frame heap allocation for the
+composition-layer pointer list (stack buffer, heap fallback for >32)
+and premultiplies the once-decoded PNG in place, avoiding a redundant
+CPU texture copy during initialization. The original static swapchain
+and FOV cache are retained.
 
 ## Helmet overlay
 
@@ -335,3 +379,4 @@ by Matthieu Bucchianeri (`mbucchia`).
 
 Build instructions, CI workflow, code signing details, and layer
 internals are in [docs/DEVELOPMENT.md](./docs/DEVELOPMENT.md).
+

@@ -325,6 +325,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "$(SolutionDir)\scripts\Gene
     <ClInclude Include="layer.h" />
     <ClInclude Include="pch.h" />
     <ClInclude Include="utils\crop_math.h" />
+    <ClInclude Include="utils\fancy_crop.h" />
     <ClInclude Include="utils\helmet_overlay.h" />
     <ClInclude Include="utils\helmet_graphics_binding.h" />
     <ClInclude Include="utils\name_utils.h" />

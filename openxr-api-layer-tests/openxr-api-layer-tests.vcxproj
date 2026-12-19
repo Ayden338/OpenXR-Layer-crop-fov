@@ -127,6 +127,7 @@
     <!-- doctest driver + tests in this project. -->
     <ClCompile Include="main.cpp" />
     <ClCompile Include="test_crop_math.cpp" />
+    <ClCompile Include="test_fancy_crop.cpp" />
     <ClCompile Include="test_helmet_config.cpp" />
     <ClCompile Include="test_helmet_graphics_binding.cpp" />
     <ClCompile Include="test_integration.cpp" />
@@ -166,3 +167,4 @@
     <Error Condition="!Exists('..\packages\Microsoft.Windows.ImplementationLibrary.1.0.220201.1\build\native\Microsoft.Windows.ImplementationLibrary.targets')" Text="$([System.String]::Format('$(ErrorText)', '..\packages\Microsoft.Windows.ImplementationLibrary.1.0.220201.1\build\native\Microsoft.Windows.ImplementationLibrary.targets'))" />
   </Target>
 </Project>
+
