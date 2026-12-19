@@ -176,6 +176,11 @@ namespace openxr_api_layer {
 
         bool isArmed() const;
         const fancy::OpaqueTiles* getOpaqueTiles() const;
+        // Preload exactly the PNG subsequently used by initialize(), and
+        // recover the aperture/quad before the game requests render sizes.
+        bool prepareAutoCropPng(const HelmetOverlayConfig& config,
+                                const std::vector<std::filesystem::path>& searchDirs,
+                                fancy::Rect& aperture,fancy::Quad& quad);
 
     private:
         // PNG pixels are decoded once in initialize() and handed down

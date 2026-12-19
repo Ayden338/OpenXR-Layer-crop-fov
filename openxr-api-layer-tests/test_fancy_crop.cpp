@@ -81,3 +81,43 @@ TEST_CASE("Fancy Crop safely rejects malformed inputs and transparent or missing
     CHECK_FALSE(valid(broken));
     CHECK(intersect(broken,{{-1,1,-1,1}}).ix.empty());
 }
+
+TEST_CASE("Automatic crop follows the full transparent aperture per calibrated eye and preserves density") {
+    auto png=helmet();OpaqueTiles tiles;REQUIRE(tiles.build(png.data(),W,H));
+    Rect uv{};REQUIRE(tiles.aperture(uv));
+    // The nonopaque tiles and bilinear guard enclose the original opening.
+    CHECK(uv.l<40.0/W);CHECK(uv.r>216.0/W);
+    CHECK(uv.b<88.0/H);CHECK(uv.t>168.0/H);
+    Quad q{0,-.025,-.25,.7,.7};
+    for(double cant:{-.12,0.,.12}){
+        Eye e{{.033,0,0},{0,std::sin(cant/2),0,std::cos(cant/2)}};
+        Rect raw{-1.1,.9,-1.,1.};Rect norm{};
+        REQUIRE(autoBounds(e,q,uv,raw,norm));
+        CHECK(norm.r-norm.l<=1.);
+        CHECK(norm.t-norm.b<.8);
+        auto b=applyBounds(raw,norm);
+        // Test ALL projected individually transparent pixel centers that
+        // are inside the raw eye view. None can lie outside the auto crop.
+        Quat inv{-e.q.x,-e.q.y,-e.q.z,e.q.w};
+        for(int y=0;y<H;++y)for(int x=0;x<W;++x) {
+            if(png[(y*W+x)*4+3]==255)continue;
+            Vec v=rotate(inv,{q.x+((x+.5)/W-.5)*q.width-e.p.x,
+                              q.y+(.5-(y+.5)/H)*q.height-e.p.y,q.z-e.p.z});
+            double a=v.x/-v.z,d=v.y/-v.z;
+            if(a>=raw.l&&a<=raw.r&&d>=raw.b&&d<=raw.t) {
+                REQUIRE(a>=b.l-1e-9);REQUIRE(a<=b.r+1e-9);
+                REQUIRE(d>=b.b-1e-9);REQUIRE(d<=b.t+1e-9);
+            }
+        }
+        auto h=autoExtent(4590,norm.t-norm.b);
+        CHECK(h>=4590*(norm.t-norm.b));CHECK(h<4590);
+    }
+    CHECK(autoExtent(4350,1.)==4350);
+    CHECK(autoExtent(4350,.42)>=4350*.42);
+    CHECK(autoExtent(0,.5)==0);
+    Rect plan{};
+    CHECK_FALSE(autoBounds({{0,0,0},{0,0,0,0}},q,uv,{-1,1,-1,1},plan));
+    CHECK_FALSE(autoBounds({{0,0,0},{0,0,0,1}},{0,0,.1,.7,.7},uv,{-1,1,-1,1},plan));
+    std::fill(png.begin(),png.end(),255);
+    REQUIRE(tiles.build(png.data(),W,H)); CHECK_FALSE(tiles.aperture(uv));
+}

@@ -27,14 +27,16 @@ class OpaqueTiles {
     static constexpr int tile = 8;
     int w = 0, h = 0, cols = 0, rows = 0;
     std::vector<uint32_t> prefix;
+    int apertureLeft=0,apertureRight=0,apertureTop=0,apertureBottom=0;
 public:
-    void reset() { w = h = cols = rows = 0; prefix.clear(); }
+    void reset() { w = h = cols = rows = 0; prefix.clear(); apertureLeft=apertureRight=apertureTop=apertureBottom=0; }
     bool ready() const { return !prefix.empty(); }
     bool build(const uint8_t* rgba, int width, int height) {
         reset();
         if (!rgba || width <= 0 || height <= 0 || width > 16384 || height > 16384 ||
             uint64_t(width) * height > 64ull * 1024 * 1024) return false;
         w = width; h = height; cols = (w + tile - 1) / tile; rows = (h + tile - 1) / tile;
+        apertureLeft=w;apertureTop=h;apertureRight=apertureBottom=0;
         const size_t stride = size_t(cols) + 1;
         prefix.assign(stride * (rows + 1), 0);
         for (int y = 0; y < rows; ++y) {
@@ -44,6 +46,12 @@ public:
                 for (int py = y * tile; opaque && py < std::min(h, (y + 1) * tile); ++py)
                     for (int px = x * tile; px < std::min(w, (x + 1) * tile); ++px)
                         if (rgba[4ull * (size_t(py) * w + px) + 3] != 255) { opaque = false; break; }
+                if(!opaque) {
+                    apertureLeft=std::min(apertureLeft,x*tile);
+                    apertureRight=std::max(apertureRight,std::min(w,(x+1)*tile));
+                    apertureTop=std::min(apertureTop,y*tile);
+                    apertureBottom=std::max(apertureBottom,std::min(h,(y+1)*tile));
+                }
                 rowSum += opaque ? 0u : 1u;
                 prefix[(y + 1) * stride + x + 1] = prefix[y * stride + x + 1] + rowSum;
             }
@@ -51,6 +59,14 @@ public:
         return true;
     }
 
+    // Bounding UV rectangle of every non-opaque tile; keep feathered edges,
+    // pinholes and all distinct transparent regions. Include filter guard.
+    bool aperture(Rect& uv) const {
+        if(!ready()||apertureLeft>=apertureRight||apertureTop>=apertureBottom)return false;
+        uv={double(std::max(0,apertureLeft-2))/w,double(std::min(w,apertureRight+2))/w,
+            double(std::max(0,apertureTop-2))/h,double(std::min(h,apertureBottom+2))/h};
+        return true;
+    }
     bool covers(double u0, double u1, double v0, double v1) const {
         if (!ready() || !std::isfinite(u0) || !std::isfinite(u1) ||
             !std::isfinite(v0) || !std::isfinite(v1) ||
@@ -92,6 +108,56 @@ inline bool project(const Eye& e, const Quad& q, double x, double y, Point& p) {
     p={.5+(e.p.x+t*d.x-q.x)/q.width,.5-(e.p.y+t*d.y-q.y)/q.height};
     return std::isfinite(p.x) && std::isfinite(p.y);
 }
+// In auto mode the intended scene is the transparent helmet aperture,
+// not any accidental view beyond the physical edges of the helmet quad.
+// Project the alpha aperture box into each calibrated eye's tangent plane.
+// All interior rays through the aperture are enclosed; irregular corners
+// within the resulting rectangle are handled by the conservative mask.
+inline bool autoBounds(Eye e,const Quad& q,const Rect& uv,Rect raw,Rect& normalized) {
+    normalized={0,1,0,1};
+    if(!normalize(e)||!valid(raw)||!valid(uv)||uv.l<0||uv.r>1||uv.b<0||uv.t>1||
+       !finite({q.x,q.y,q.z})||!std::isfinite(q.width)||!std::isfinite(q.height)||
+       q.width<=0||q.height<=0||q.z>=e.p.z)return false;
+    Quat inv{-e.q.x,-e.q.y,-e.q.z,e.q.w};
+    Rect box{1e30,-1e30,1e30,-1e30};
+    for(double u:{uv.l,uv.r})for(double v:{uv.b,uv.t}){
+        Vec world{q.x+(u-.5)*q.width-e.p.x,q.y+(.5-v)*q.height-e.p.y,q.z-e.p.z};
+        Vec view=rotate(inv,world);
+        if(!finite(view)||view.z>=-1e-5)return false;
+        double x=view.x/-view.z,y=view.y/-view.z;
+        box.l=std::min(box.l,x);box.r=std::max(box.r,x);
+        box.b=std::min(box.b,y);box.t=std::max(box.t,y);
+    }
+    double dx=raw.r-raw.l,dy=raw.t-raw.b;
+    // Keep 2% of the native tangent extent beyond each aperture edge
+    // to allow filtering, minor calibration drift and compositor motion.
+    constexpr double guard=.02;
+    if(box.r<raw.l||box.l>raw.r||box.t<raw.b||box.b>raw.t)return false;
+    Rect b{std::clamp((box.l-raw.l)/dx-guard,0.,1.),
+           std::clamp((box.r-raw.l)/dx+guard,0.,1.),
+           std::clamp((box.b-raw.b)/dy-guard,0.,1.),
+           std::clamp((box.t-raw.b)/dy+guard,0.,1.)};
+    // Never collapse an axis, nor trim the eye's forward ray. Expand only.
+    auto expand=[](double& lo,double& hi,double center){
+        lo=std::min(lo,std::clamp(center,0.,1.));hi=std::max(hi,std::clamp(center,0.,1.));
+        if(hi-lo<.25){double mid=(lo+hi)*.5;lo=std::clamp(mid-.125,0.,.75);hi=lo+.25;}
+    };
+    expand(b.l,b.r,-raw.l/dx);expand(b.b,b.t,-raw.b/dy);
+    if(!valid(b))return false;
+    normalized=b;return true;
+}
+
+inline Rect applyBounds(Rect raw,Rect b){
+    return {raw.l+(raw.r-raw.l)*b.l,raw.l+(raw.r-raw.l)*b.r,
+            raw.b+(raw.t-raw.b)*b.b,raw.b+(raw.t-raw.b)*b.t};
+}
+inline uint32_t autoExtent(uint32_t original,double fraction){
+    if(!original||!std::isfinite(fraction)||fraction<=0||fraction>=1)return original;
+    // Round up, then cap at the recommendation, preserving pixel density.
+    const uint64_t size=uint64_t(std::ceil(double(original)*fraction));
+    return uint32_t(std::min<uint64_t>(original,std::max<uint64_t>(8,(size+7)&~uint64_t(7))));
+}
+
 inline bool covered(const Eye& e,const Quad& q,const OpaqueTiles& tiles,Rect r) {
     double u0=1e30,u1=-1e30,v0=1e30,v1=-1e30;
     // A planar perspective transform has extrema at corners when all

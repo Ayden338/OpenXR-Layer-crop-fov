@@ -237,48 +237,69 @@ if you want the option to tweak mid-session. Flip it to `false` for
 benchmarking, replays, or any session where you've already settled
 on your numbers and don't want any extra threads in the process.
 
-## Fancy Crop (experimental, optional)
+## Automatic helmet crop (Fancy Crop, experimental)
 
-This fork adds precision cropping **without adding extra helmet layers or
-lighting**. Your existing rectangular crop and flat PNG remain unchanged.
-When enabled, the layer identifies fully opaque helmet regions inside each
-eye's existing cropped view and combines their triangles with the runtime's
-native hidden/visible visibility meshes. No custom game shaders, texture
-readbacks, or per-frame helmet uploads.
+Set all six manual crop values to zero and enable `fancy_crop`.
+This single switch calculates a **per-eye automatic rectangular crop from
+the transparent aperture of the actual helmet PNG**, scales the recommended
+render sizes, then adds a conservative irregular visibility mask when the
+application supports it. In automatic mode the manual crop percentages
+are ignored. The original manual mode is unchanged when Fancy Crop is off.
 
-To test, add the following **top-level** keys to your existing per-game
-settings JSON (keep your other settings):
+In the existing per-game JSON, use:
 
 ```json
+"crop_left_percent": 0,
+"crop_right_percent": 0,
+"crop_left_right_percent": 0,
+"crop_right_left_percent": 0,
+"crop_top_percent": 0,
+"crop_bottom_percent": 0,
 "fancy_crop": true,
 "live_edit": false
 ```
 
-Keep `helmet_overlay.enabled` true and `helmet_overlay.stereo_enabled`
-false (the original single flat quad). Restart the game after changing
-geometry, PNG, IPD, or crop settings. The feature defaults to false so
-existing users retain exactly the previous crop behavior. Do not combine
-with Helmet3D, Adaptive FOV, or another FOV-modifying layer.
+Keep the flat helmet enabled (`helmet_overlay.enabled: true`,
+`stereo_enabled: false`). There is still only one static helmet quad,
+with no lighting or additional graphics layers.
 
-The app must already enable `XR_KHR_visibility_mask` and use its triangle
-meshes; the layer deliberately does not force the extension. The mask is
-prepared after the first successful opaque stereo frame with the helmet
-submitted. Applications that only query masks on startup, use only
-line-loop masks, or ignore the refresh event may see **no benefit**.
-Native mask changes or a change in runtime FOV disarm the custom mask and
-request a refresh. Restart if you observe exposed holes or instability.
+**First run:** start the game in VR and allow an actual stereo frame
+with the helmet to be presented. This records the true per-eye poses
+and raw FOV in a separate app calibration file. Close and restart the
+game. Allocation recommendations are needed before valid eye poses
+are available, so the first run cannot safely auto-size them.
 
-Check the per-game log for `FANCY CROP READY` and
-`FANCY CROP MESH DELIVERED`. Delivery does not prove actual rendering
-savings. The percentage logged is additional geometric area within the
-remaining rectangle, not a GPU-time estimate. Check GPU frame times with
-Fancy Crop off/on at the same visible FOV.
+**Subsequent runs:** the layer loads the runtime-specific calibration,
+uses the actual PNG's alpha aperture to plan before swapchain enumeration,
+and preloads that same PNG for the original static texture upload. The
+frustum is only narrowed once the head-relative poses and FOV have been
+verified. A small margin preserves filtered visor edges and minor pose
+variation. Pixels outside the intended helmet aperture are not treated as
+part of the visible scene, even where the flat quad ends. This is deliberate.
+Changing PNG, distance, angular size or offset is recalculated automatically
+on restart, without manual crop percentages. Change IPD/runtime/headset:
+recalibrate and restart if the log requests it. If calibration mismatches,
+the layer falls back to the native FOV; a smaller startup render allocation
+may persist until restart.
 
-This update also avoids the usual per-frame heap allocation for the
-composition-layer pointer list (stack buffer, heap fallback for >32)
-and premultiplies the once-decoded PNG in place, avoiding a redundant
-CPU texture copy during initialization. The original static swapchain
-and FOV cache are retained.
+Auto sizing is for native mutable primary stereo with the supported
+D3D11/D3D12 binding. No force-enabled extension or game-specific hook.
+The rectangle does **not** require `XR_KHR_visibility_mask`; the irregular
+extra mask does. If the game ignores its visibility mask, the rectangular
+savings still apply if it honors OpenXR recommended dimensions and FOV.
+Games that allocate independently may not reduce render target sizes.
+
+Do not combine with other FOV-modifying layers. Test with VectorXR and
+Helmet3D disabled. Restart when changing geometry or switching the feature.
+Look for `AUTO CROP CALIBRATION SAVED`, then on the next session
+`AUTO CROP PLAN READY`, `AUTO CROP eye ... recommended ...` and
+`AUTO CROP ACTIVE`. Irregular mask logs remain `FANCY CROP READY`
+and `FANCY CROP MESH DELIVERED`. No log alone proves GPU timing savings.
+
+The original static swapchain and FOV cache are retained. Normal-sized
+composition-layer arrays use a stack buffer, and a decoded PNG is reused
+for one-time alpha analysis/premultiplied upload. No per-frame alpha scan,
+lighting probe or draw call is added.
 
 ## Helmet overlay
 
