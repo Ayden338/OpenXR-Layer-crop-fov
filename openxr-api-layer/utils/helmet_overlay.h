@@ -43,6 +43,7 @@
 // (e.g. the standalone unit tests via helmet_config_parser.h) still
 // see XrSession, XrTime, XrCompositionLayerBaseHeader, etc.
 #include <openxr/openxr.h>
+#include "fancy_crop.h"
 
 namespace openxr_api_layer {
 
@@ -55,6 +56,7 @@ namespace openxr_api_layer {
     // User-facing configuration, mirrored from settings.json.
     struct HelmetOverlayConfig {
         bool enabled = false;
+        bool captureAlphaForFancyCrop = false; // internal; not a separate JSON setting
         std::string imageRelativePath = "helmet-F1_medium.png";
 
         // Optional stereoscopic mode. When enabled, the layer creates
@@ -173,6 +175,12 @@ namespace openxr_api_layer {
         XrSpace getViewSpace() const;
 
         bool isArmed() const;
+        const fancy::OpaqueTiles* getOpaqueTiles() const;
+        // Preload exactly the PNG subsequently used by initialize(), and
+        // recover the aperture/quad before the game requests render sizes.
+        bool prepareAutoCropPng(const HelmetOverlayConfig& config,
+                                const std::vector<std::filesystem::path>& searchDirs,
+                                fancy::Rect& aperture,fancy::Quad& quad);
 
     private:
         // PNG pixels are decoded once in initialize() and handed down
@@ -181,7 +189,7 @@ namespace openxr_api_layer {
         // sets up the XrSwapchain + the staging texture (with the
         // brightness multiplier baked in); tryInitQuad() then builds
         // the XrCompositionLayerQuad on top of those.
-        bool createSwapchainFromPng(const uint8_t* pngPixels,
+        bool createSwapchainFromPng(uint8_t* pngPixels,
                                     int pngWidth,
                                     int pngHeight,
                                     XrSwapchain* outSwapchain);
@@ -198,3 +206,4 @@ namespace openxr_api_layer {
     };
 
 } // namespace openxr_api_layer
+

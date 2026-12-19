@@ -63,6 +63,14 @@ namespace openxr_api_layer {
         "live_edit                 true reloads this file every frame so you\n"
         "                          can tune crop values with the headset on.\n"
         "                          Leave false for normal play.\n"
+        "fancy_crop                Experimental; true automatically crops the\n"
+        "                          flat PNG visor and recommended render sizes.\n"
+        "                          Manual crop percentages are ignored in auto mode.\n"
+        "                          Alpha 248-254 is treated as solid in memory.\n"
+        "                          First run captures eye calibration; restart.\n"
+        "                          Additional irregular mask if app supports it.\n"
+        "                          Requires live_edit=false, stereo_enabled=false.\n"
+        "                          Restart after geometry edits or calibration.\n"
         "\n"
         "helmet_overlay (object)\n"
         "  enabled                 true/false. Draw a helmet visor overlay.\n"
@@ -84,3 +92,4 @@ namespace openxr_api_layer {
         "(disable_environment) - see the project README.\n";
 
 } // namespace openxr_api_layer
+

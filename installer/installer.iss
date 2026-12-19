@@ -87,25 +87,12 @@ Source: "default_settings.json"; DestDir: "{localappdata}\{#MyAppName}"; \
 Source: "settings.help.txt"; DestDir: "{localappdata}\{#MyAppName}"; \
   Flags: ignoreversion uninsneveruninstall
 
-; Bundled helmet PNGs. These go NEXT TO THE DLL under {app}\helmets and are
-; read directly from there at runtime — the overlay resolves a helmet name
-; against {app}\helmets FIRST, then the user's %LOCALAPPDATA%\{#MyAppName}\
-; helmets dir. Keeping the shipped set in {app} means an installer upgrade of
-; these PNGs takes effect immediately (no stale per-user copy shadowing it),
-; and it is a single shared location so it works regardless of which account
-; launches the game. Users drop their OWN PNGs in the %LOCALAPPDATA% dir
-; (created by the DLL on first run) and reference them by name.
-;
-;   - ignoreversion : refresh the canonical helmet-F1_*.png set on upgrade.
-; NOTE: no uninsneveruninstall here. These are bundled program files under
-; {app}, NOT user data — they must be uninstalled normally so Inno can remove
-; {app}\helmets and then {app} itself. (The user's %LOCALAPPDATA% PNGs, in a
-; different folder, are never swept.)
-; The build's PostBuildEvent populates bin\x64\Release\helmets\ from
-; openxr-api-layer\assets\helmets\.
+; Bundled helmets are installed only when absent. Preserve a user's existing
+; image even if they replaced a shipped filename in the installation folder.
+; Settings and existing images remain unchanged when updating the DLL.
 Source: "..\bin\x64\Release\helmets\*.png"; \
   DestDir: "{app}\helmets"; \
-  Flags: ignoreversion
+  Flags: onlyifdoesntexist
 
 [Registry]
 ; Register the layer as an implicit API layer for the OpenXR 1.x loader.
@@ -115,3 +102,4 @@ Source: "..\bin\x64\Release\helmets\*.png"; \
 Root: HKLM; Subkey: "Software\Khronos\OpenXR\1\ApiLayers\Implicit"; \
   ValueName: "{app}\{#MyAppName}.json"; ValueType: dword; ValueData: 0; \
   Flags: uninsdeletevalue
+

@@ -24,6 +24,14 @@ crop_right_left_percent   % cropped from the RIGHT eye's INNER edge.
 live_edit                 true reloads this file every frame so you
                           can tune crop values with the headset on.
                           Leave false for normal play.
+fancy_crop                Experimental; true automatically crops the
+                          flat PNG visor and recommended render sizes.
+                          Manual crop percentages are ignored in auto mode.
+                          Alpha 248-254 is treated as solid in memory.
+                          First run captures eye calibration; restart.
+                          Additional irregular mask if app supports it.
+                          Requires live_edit=false, stereo_enabled=false.
+                          Restart after geometry edits or calibration.
 
 helmet_overlay (object)
   enabled                 true/false. Draw a helmet visor overlay.

@@ -141,6 +141,12 @@ namespace openxr_api_layer {
     struct HelmetOverlay::Impl {
         HelmetOverlayMode mode = HelmetOverlayMode::Disabled;
         HelmetOverlayConfig config;
+        fancy::OpaqueTiles opaqueTiles;
+        // Retain the decoded PNG only until session initialization consumes it.
+        std::unique_ptr<uint8_t,decltype(&stbi_image_free)> preparedPixels{nullptr,&stbi_image_free};
+        std::filesystem::path preparedPath;
+        int preparedWidth=0,preparedHeight=0;
+        fancy::OpaqueTiles preparedTiles;
 
         OpenXrApi* api = nullptr;
         XrSession session = XR_NULL_HANDLE;
@@ -220,13 +226,46 @@ namespace openxr_api_layer {
             return true;
         }
 
+        void normalizeAutoAlpha(uint8_t* rgba,int w,int h) {
+            const auto changed=fancy::normalizeNearOpaque(rgba,w,h);
+            if(changed)Log(fmt::format("AUTO CROP: normalized {} near-opaque texels (alpha 248..254)\n",changed));
+        }
+
     } // namespace
+
+    bool HelmetOverlay::prepareAutoCropPng(const HelmetOverlayConfig& config,
+                                          const std::vector<std::filesystem::path>& searchDirs,
+                                          fancy::Rect& aperture,fancy::Quad& quad) {
+        m_impl->preparedPixels.reset();m_impl->preparedTiles.reset();m_impl->preparedPath.clear();
+        for(const auto& dir:searchDirs){
+            std::error_code ec;auto path=dir/config.imageRelativePath;
+            if(std::filesystem::exists(path,ec)){m_impl->preparedPath=path;break;}
+        }
+        if(m_impl->preparedPath.empty()||!config.enabled||config.stereoEnabled)return false;
+        uint8_t* pixels=nullptr;
+        int w=0,h=0;
+        if(!loadPngRgba8(m_impl->preparedPath,&pixels,&w,&h))return false;
+        m_impl->preparedPixels.reset(pixels);
+        m_impl->preparedWidth=w;m_impl->preparedHeight=h;
+        normalizeAutoAlpha(pixels,w,h);
+        if(!m_impl->preparedTiles.build(pixels,w,h)||!m_impl->preparedTiles.aperture(aperture))return false;
+        Log(fmt::format("AUTO CROP aperture UV: left={:.4f}, right={:.4f}, top={:.4f}, bottom={:.4f}\n",
+                        aperture.l,aperture.r,aperture.b,aperture.t));
+        constexpr float pi=3.14159265358979323846f;
+        float halfFov=config.horizontal_fov_deg*.5f*pi/180.f;
+        float width=2.f*config.distance_m*std::tan(halfFov);
+        float height=width*(float(h)/float(w));
+        float y=config.distance_m*std::tan(config.vertical_offset_deg*pi/180.f);
+        quad={0,y,-config.distance_m,width,height};
+        return std::isfinite(width)&&std::isfinite(height)&&width>0&&height>0;
+    }
 
     bool HelmetOverlay::initialize(OpenXrApi* api,
                                    XrSession session,
                                    const void* sessionCreateInfoNextChain,
                                    const HelmetOverlayConfig& config,
                                    const std::vector<std::filesystem::path>& helmetsSearchDirs) {
+        m_impl->opaqueTiles.reset();
         m_impl->config = config;
         m_impl->api = api;
         m_impl->session = session;
@@ -457,13 +496,29 @@ namespace openxr_api_layer {
 
         PixelGuard pngPixels;
         int pngW = 0, pngH = 0;
-        if (!loadPngRgba8(pngPath, &pngPixels.p, &pngW, &pngH)) {
+        if(m_impl->preparedPixels&&m_impl->preparedPath==pngPath) {
+            pngPixels.p=m_impl->preparedPixels.release();
+            pngW=m_impl->preparedWidth;pngH=m_impl->preparedHeight;
+            m_impl->opaqueTiles=std::move(m_impl->preparedTiles);
+        } else if (!loadPngRgba8(pngPath, &pngPixels.p, &pngW, &pngH)) {
             return false;
         }
+        m_impl->preparedPixels.reset();m_impl->preparedTiles.reset();m_impl->preparedPath.clear();
 
         m_impl->pngAspectRatio =
             static_cast<float>(pngH) / static_cast<float>(pngW);
 
+        // Reuse the decoded PNG to obtain alpha coverage with no second decode.
+        if (config.captureAlphaForFancyCrop && !m_impl->opaqueTiles.ready()) {
+            try {
+                normalizeAutoAlpha(pngPixels.p,pngW,pngH);
+                if (!m_impl->opaqueTiles.build(pngPixels.p,pngW,pngH))
+                    Log("Fancy Crop: alpha coverage unavailable; using normal crop\n");
+            } catch (...) {
+                m_impl->opaqueTiles.reset();
+                Log("Fancy Crop: alpha coverage allocation failed; using normal crop\n");
+            }
+        }
         if (!createSwapchainFromPng(pngPixels.p, pngW, pngH, &m_impl->swapchain) ||
             !tryInitQuad(m_impl->swapchain, pngW, pngH,
                          XR_EYE_VISIBILITY_BOTH, &m_impl->quadLayer)) {
@@ -495,7 +550,7 @@ namespace openxr_api_layer {
     // dance entirely. Both staging and the swapchain image pointer
     // are released at the end of the function; only the XrSwapchain
     // handle survives, used by m_impl->quadLayer.subImage.swapchain.
-    bool HelmetOverlay::createSwapchainFromPng(const uint8_t* pngPixels,
+    bool HelmetOverlay::createSwapchainFromPng(uint8_t* pngPixels,
                                                int pngWidth,
                                                int pngHeight,
                                                XrSwapchain* outSwapchain) {
@@ -577,17 +632,17 @@ namespace openxr_api_layer {
             swapchainImage = wrappedSwapchainImage.Get();
         }
 
+        // The caller owns a freshly decoded mutable PNG. Premultiply in
+        // place, avoiding a second full-size CPU buffer and memcpy.
         const size_t pixelBytes = static_cast<size_t>(texW) * texH * 4u;
-        std::vector<uint8_t> uploadBytes(pixelBytes);
-        std::memcpy(uploadBytes.data(), pngPixels, pixelBytes);
-
         const float bright = m_impl->config.brightness;
-        for (size_t i = 0; i + 3 < uploadBytes.size(); i += 4) {
-            const float a = uploadBytes[i + 3] / 255.0f;
+        for (size_t i = 0; i + 3 < pixelBytes; i += 4) {
+            if (bright == 1.0f && pngPixels[i + 3] == 255) continue;
+            const float a = pngPixels[i + 3] / 255.0f;
             const float scale = a * bright;
-            uploadBytes[i + 0] = static_cast<uint8_t>(uploadBytes[i + 0] * scale);
-            uploadBytes[i + 1] = static_cast<uint8_t>(uploadBytes[i + 1] * scale);
-            uploadBytes[i + 2] = static_cast<uint8_t>(uploadBytes[i + 2] * scale);
+            pngPixels[i + 0] = static_cast<uint8_t>(pngPixels[i + 0] * scale);
+            pngPixels[i + 1] = static_cast<uint8_t>(pngPixels[i + 1] * scale);
+            pngPixels[i + 2] = static_cast<uint8_t>(pngPixels[i + 2] * scale);
         }
         Log(fmt::format(
             "HelmetOverlay: premultiplied alpha + brightness={:.2f} into texture\n",
@@ -604,7 +659,7 @@ namespace openxr_api_layer {
         td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
 
         D3D11_SUBRESOURCE_DATA sd{};
-        sd.pSysMem = uploadBytes.data();
+        sd.pSysMem = pngPixels;
         sd.SysMemPitch = texW * 4u;
 
         ComPtr<ID3D11Texture2D> staging;
@@ -871,6 +926,7 @@ namespace openxr_api_layer {
 
     void HelmetOverlay::shutdown() {
         if (!m_impl) return;
+        m_impl->opaqueTiles.reset();
         if (m_impl->api) {
             if (m_impl->viewSpace != XR_NULL_HANDLE) {
                 m_impl->api->xrDestroySpace(m_impl->viewSpace);
@@ -899,8 +955,14 @@ namespace openxr_api_layer {
         m_impl->mode = HelmetOverlayMode::Disabled;
     }
 
+    const fancy::OpaqueTiles* HelmetOverlay::getOpaqueTiles() const {
+        return m_impl && m_impl->mode == HelmetOverlayMode::Quad &&
+               m_impl->opaqueTiles.ready() ? &m_impl->opaqueTiles : nullptr;
+    }
+
     bool HelmetOverlay::isArmed() const {
         return m_impl && m_impl->mode != HelmetOverlayMode::Disabled;
     }
 
 } // namespace openxr_api_layer
+

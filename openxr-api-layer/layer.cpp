@@ -35,6 +35,9 @@
 #include <utils/settings_help_text.h>
 
 #include <rapidjson/document.h>
+#include <array>
+#include <cstring>
+#include <type_traits>
 #include <rapidjson/error/en.h>
 
 namespace openxr_api_layer {
@@ -130,6 +133,7 @@ namespace openxr_api_layer {
             << "  \"crop_left_right_percent\": 0,\n"
             << "  \"crop_right_left_percent\": 0,\n"
             << "  \"live_edit\": false,\n"
+            << "  \"fancy_crop\": false,\n"
             << "  \"helmet_overlay\": {\n"
             << "    \"enabled\": true,\n"
             << "    \"image\": \"helmet-F1_medium.png\",\n"
@@ -401,6 +405,7 @@ namespace openxr_api_layer {
         config.cropTopFactor = clampFactor(topPct);
         config.cropBottomFactor = clampFactor(bottomPct);
         config.liveEdit = liveEdit;
+        config.fancyCrop = readJsonBool(doc, "fancy_crop", false);
 
         Log(fmt::format("Crop config: enabled={}, left={:.1f}, right={:.1f}, "
                          "left_right={:.1f}, right_left={:.1f}, "
@@ -475,6 +480,14 @@ namespace openxr_api_layer {
             XrResult result = m_bypassApiLayer ? m_xrGetInstanceProcAddr(instance, name, function)
                                                : OpenXrApi::xrGetInstanceProcAddr(instance, name, function);
 
+            // Mask hooks are opt-in, only for an extension the app enabled
+            // and the downstream runtime exposes. Do not advertise/force it.
+            if (m_fancyEligible && XR_SUCCEEDED(result) && function && *function) {
+                if (std::strcmp(name,"xrGetVisibilityMaskKHR")==0)
+                    *function=reinterpret_cast<PFN_xrVoidFunction>(&OpenXrLayer::fancyMaskThunk);
+                else if (std::strcmp(name,"xrPollEvent")==0)
+                    *function=reinterpret_cast<PFN_xrVoidFunction>(&OpenXrLayer::fancyPollThunk);
+            }
             TraceLoggingWrite(g_traceProvider, "xrGetInstanceProcAddr", TLPArg(*function, "Function"));
 
             return result;
@@ -544,6 +557,7 @@ namespace openxr_api_layer {
             m_config = openxr_api_layer::loadConfig(m_configFilePath, m_appName);
             m_helmetConfig = openxr_api_layer::loadHelmetConfig(m_configFilePath);
             ++m_configGen;
+            configureFancyCrop(createInfo);
             if (!m_config.enabled) {
                 Log(fmt::format("{} is disabled in {}\n", LayerName, m_configFilePath.string()));
                 m_bypassApiLayer = true;
@@ -586,6 +600,7 @@ namespace openxr_api_layer {
                                                  XR_VERSION_PATCH(instanceProperties.runtimeVersion));
             TraceLoggingWrite(g_traceProvider, "xrCreateInstance", TLArg(runtimeName.c_str(), "RuntimeName"));
             Log(fmt::format("Using OpenXR runtime: {}\n", runtimeName));
+            m_autoRuntimeKey=runtimeName;
 
             return result;
         }
@@ -608,6 +623,7 @@ namespace openxr_api_layer {
                     CHECK_XRCMD(OpenXrApi::xrGetSystemProperties(instance, *systemId, &systemProperties));
                     TraceLoggingWrite(g_traceProvider, "xrGetSystem", TLArg(systemProperties.systemName, "SystemName"));
                     Log(fmt::format("Using OpenXR system: {}\n", systemProperties.systemName));
+                    if(m_autoEligible)loadAutoPlan(*systemId,systemProperties);
                 }
 
                 m_systemId = *systemId;
@@ -641,6 +657,16 @@ namespace openxr_api_layer {
                 TraceLoggingWrite(g_traceProvider, "xrCreateSession", TLXArg(*session, "Session"));
 
                 m_strippedAppLayerLogged = false;  // re-arm one-shot for the new session
+                if (m_autoEligible) {
+                    std::lock_guard<std::mutex> lock(m_fancyMutex);
+                    m_autoVerified=false;m_autoRejected=false;
+                    m_fancySession=*session;
+                    m_fancyAttempted=false;
+                    m_fancyActive=false;
+                    m_fancyPending=0;
+                    m_fancyChanged={};
+                    m_fancyMasks={};
+                }
 
                 // Arm the helmet overlay. Best-practices: any failure
                 // here must NEVER crash the host; the overlay degrades
@@ -673,6 +699,14 @@ namespace openxr_api_layer {
         XrResult xrDestroySession(XrSession session) override {
             TraceLoggingWrite(g_traceProvider, "xrDestroySession", TLXArg(session, "Session"));
 
+            if(m_autoEligible) {
+                std::lock_guard<std::mutex> lock(m_fancyMutex);
+                if(session==m_fancySession) {
+                    m_autoVerified=false;m_autoRejected=true;
+                    m_fancyActive=false; m_fancyAttempted=true; m_fancyPending=0;
+                    m_fancyChanged={};m_fancyMasks={};m_fancySession=XR_NULL_HANDLE;
+                }
+            }
             // Release overlay resources BEFORE forwarding: once the runtime
             // destroys the session, its XrSwapchain / XrSpace handles are
             // invalid and calling the destroy PFNs on them would be UB.
@@ -767,6 +801,8 @@ namespace openxr_api_layer {
             // untouched so the original layer array (which may live on
             // the app's stack) is not copied.
             if (!haveHelmet && !anyStrippable) {
+                if(m_autoVerified){m_autoVerified=false;m_autoRejected=true;Log("AUTO CROP stopped: helmet not submitted; restart\n");}
+                if(m_fancyActive.load(std::memory_order_relaxed)) disarmFancy("helmet not submitted");
                 return OpenXrApi::xrEndFrame(session, frameEndInfo);
             }
 
@@ -774,8 +810,15 @@ namespace openxr_api_layer {
             // drop the invalid ones, append the helmet if armed. OpenXR
             // composition is back-to-front, so the helmet last puts it in
             // front of everything the game submitted.
-            std::vector<const XrCompositionLayerBaseHeader*> patched;
-            patched.reserve(frameEndInfo->layerCount + helmetLayerCount);
+            // Small-buffer optimization: normal cockpit frames need only a
+            // handful of layers. No heap allocation per frame in that case.
+            using LayerPtr = const XrCompositionLayerBaseHeader*;
+            std::array<LayerPtr,32> localLayers{};
+            std::vector<LayerPtr> overflow;
+            const size_t capacity=size_t(frameEndInfo->layerCount)+helmetLayerCount;
+            LayerPtr* patched=localLayers.data();
+            if(capacity>localLayers.size()){overflow.resize(capacity);patched=overflow.data();}
+            uint32_t patchedCount=0;
             for (uint32_t i = 0; i < frameEndInfo->layerCount; ++i) {
                 const auto* layer = frameEndInfo->layers ? frameEndInfo->layers[i] : nullptr;
                 if (isQuadRectInvalid(layer)) {
@@ -794,19 +837,28 @@ namespace openxr_api_layer {
                     }
                     continue;
                 }
-                patched.push_back(layer);
+                patched[patchedCount++]=layer;
             }
             if (haveHelmet) {
                 for (uint32_t i = 0; i < helmetLayerCount; ++i) {
-                    if (helmetLayers[i]) patched.push_back(helmetLayers[i]);
+                    if (helmetLayers[i]) patched[patchedCount++]=helmetLayers[i];
                 }
             }
 
             XrFrameEndInfo patchedInfo = *frameEndInfo;
-            patchedInfo.layerCount = static_cast<uint32_t>(patched.size());
-            patchedInfo.layers = patched.data();
+            patchedInfo.layerCount = patchedCount;
+            patchedInfo.layers = patched;
 
-            return OpenXrApi::xrEndFrame(session, &patchedInfo);
+            const XrResult submitted=OpenXrApi::xrEndFrame(session, &patchedInfo);
+            if(m_autoEligible) {
+                if(XR_FAILED(submitted)||!haveHelmet) {
+                    if(m_autoVerified){m_autoVerified=false;m_autoRejected=true;Log("AUTO CROP stopped: helmet submission failed; restart\n");}
+                    if(m_fancyActive.load(std::memory_order_relaxed)) disarmFancy("overlay submission failed");
+                } else if(!m_fancyAttempted.load(std::memory_order_relaxed)) {
+                    prepareFancy(session,frameEndInfo,helmetLayers[0]);
+                }
+            }
+            return submitted;
         }
 
         // https://www.khronos.org/registry/OpenXR/specs/1.0/html/xrspec.html#xrEnumerateViewConfigurationViews
@@ -826,7 +878,26 @@ namespace openxr_api_layer {
             const XrResult result = OpenXrApi::xrEnumerateViewConfigurationViews(
                 instance, systemId, viewConfigurationType, viewCapacityInput, viewCountOutput, views);
 
-            if (XR_SUCCEEDED(result) && m_config.enabled && views && viewCapacityInput > 0) {
+            if (XR_SUCCEEDED(result) && m_config.enabled && views && viewCountOutput && viewCapacityInput > 0) {
+                if(m_autoEligible) {
+                    // Fancy Crop is the single automatic-mode switch. Manual
+                    // factors are not used at all. Unsupported view types,
+                    // no calibration, or immutable FOV keep native sizes.
+                    if(!m_autoReady||systemId!=m_systemId||
+                       viewConfigurationType!=XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO||
+                       *viewCountOutput!=2||viewCapacityInput<2)return result;
+                    if(!views[0].recommendedImageRectWidth||!views[1].recommendedImageRectWidth||
+                       !views[0].recommendedImageRectHeight||!views[1].recommendedImageRectHeight)return result;
+                    for(unsigned i=0;i<2;++i) {
+                        auto& v=views[i];const auto& b=m_autoBounds[i];
+                        const auto w=v.recommendedImageRectWidth,h=v.recommendedImageRectHeight;
+                        v.recommendedImageRectWidth=fancy::autoExtent(w,b.r-b.l);
+                        v.recommendedImageRectHeight=fancy::autoExtent(h,b.t-b.b);
+                        if(!m_autoSized)Log(fmt::format("AUTO CROP eye {}: recommended {}x{} -> {}x{}\n",
+                            i,w,h,v.recommendedImageRectWidth,v.recommendedImageRectHeight));
+                    }
+                    m_autoSized=true;return result;
+                }
                 for (uint32_t i = 0; i < *viewCountOutput && i < viewCapacityInput; i++) {
                     const uint32_t origWidth = views[i].recommendedImageRectWidth;
                     const uint32_t origHeight = views[i].recommendedImageRectHeight;
@@ -898,7 +969,44 @@ namespace openxr_api_layer {
             const XrResult result = OpenXrApi::xrLocateViews(
                 session, viewLocateInfo, viewState, viewCapacityInput, viewCountOutput, views);
 
-            if (XR_SUCCEEDED(result) && m_config.enabled && views && viewCapacityInput > 0) {
+            if (XR_SUCCEEDED(result) && m_config.enabled && views && viewCountOutput && viewCapacityInput > 0) {
+                bool automatic=false;
+                if(m_autoEligible&&m_autoReady&&m_autoSized&&!m_autoRejected&&viewLocateInfo&&
+                   viewLocateInfo->viewConfigurationType==XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO&&
+                   *viewCountOutput==2&&viewCapacityInput>=2&&session==m_fancySession&&m_helmetOverlay.isArmed()) {
+                    if(!sameFov(views[0].fov,m_autoViews[0].fov)||!sameFov(views[1].fov,m_autoViews[1].fov)) {
+                        rejectAuto("runtime FOV differs from calibration");
+                    } else if(!m_autoVerified) {
+                        // Verify the actual VIEW-space eye poses before the
+                        // first narrowed projection, not against game-world poses.
+                        XrView headViews[2]={{XR_TYPE_VIEW},{XR_TYPE_VIEW}};
+                        if(locateHeadEyes(session,viewLocateInfo->displayTime,m_helmetOverlay.getViewSpace(),headViews)) {
+                            if(!sameView(headViews[0],m_autoViews[0])||!sameView(headViews[1],m_autoViews[1]))
+                                rejectAuto("head-relative eye geometry differs from calibration");
+                            else {m_autoVerified=true;Log("AUTO CROP ACTIVE: calibrated aperture verified\n");}
+                        }
+                    }
+                    automatic=m_autoVerified&&!m_autoRejected;
+                }
+                // A runtime FOV change invalidates a cached mask. Leave the
+                // original rectangle path alone; ask the app to restore its
+                // native mask and require restart for Fancy Crop.
+                if(m_fancyActive.load(std::memory_order_acquire)&&viewLocateInfo&&
+                   viewLocateInfo->viewConfigurationType==XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO&&
+                   *viewCountOutput==2&&viewCapacityInput>=2) {
+                    std::lock_guard<std::mutex> lock(m_fancyMutex);
+                    if(session==m_fancySession&&m_fancyActive) {
+                        for(unsigned i=0;i<2;++i) {
+                            const auto& a=views[i].fov;const auto& b=m_fancyRawFov[i];
+                            if(std::abs(a.angleLeft-b.angleLeft)>1e-4f||
+                               std::abs(a.angleRight-b.angleRight)>1e-4f||
+                               std::abs(a.angleUp-b.angleUp)>1e-4f||
+                               std::abs(a.angleDown-b.angleDown)>1e-4f) {
+                                disarmFancyLocked("runtime FOV changed");break;
+                            }
+                        }
+                    }
+                }
                 for (uint32_t i = 0; i < *viewCountOutput && i < viewCapacityInput; i++) {
                     const XrFovf origFov = views[i].fov;
 
@@ -911,7 +1019,9 @@ namespace openxr_api_layer {
                     // outputs — we don't need IEEE equality semantics here,
                     // just "did the input change".
                     XrFovf narrowed;
-                    if (i < kMaxCachedViews &&
+                    if(m_autoEligible&&!automatic) {
+                        narrowed=origFov; // calibration/fallback session; never guess
+                    } else if (i < kMaxCachedViews &&
                         m_fovCache[i].configGen == m_configGen &&
                         std::memcmp(&m_fovCache[i].origFov, &origFov, sizeof(XrFovf)) == 0) {
                         narrowed = m_fovCache[i].narrowedFov;
@@ -920,7 +1030,7 @@ namespace openxr_api_layer {
                         // already per-view (m_fovCache[i]) so the per-eye
                         // narrowed result lives in its own slot and never
                         // collides with the other eye's cache entry.
-                        narrowed = narrowFov(origFov, m_config, static_cast<int>(i));
+                        narrowed = automatic ? autoFov(origFov,i) : narrowFov(origFov,m_config,static_cast<int>(i));
                         if (i < kMaxCachedViews) {
                             m_fovCache[i].origFov = origFov;
                             m_fovCache[i].narrowedFov = narrowed;
@@ -952,6 +1062,313 @@ namespace openxr_api_layer {
         }
 
       private:
+        void configureFancyCrop(const XrInstanceCreateInfo* ci) {
+            if(!m_config.fancyCrop||!m_config.enabled)return;
+            if(m_config.liveEdit||!m_helmetConfig.enabled||m_helmetConfig.stereoEnabled) {
+                Log("AUTO/FANCY CROP unavailable: enable the flat helmet; disable live_edit and stereo_enabled; restart\n");
+                return;
+            }
+            bool extension=false,d3d=false,otherGraphics=false;
+            for(uint32_t i=0;i<ci->enabledExtensionCount;++i) {
+                std::string_view n(ci->enabledExtensionNames[i]);
+                if(n==XR_KHR_VISIBILITY_MASK_EXTENSION_NAME)extension=true;
+                if(n=="XR_KHR_D3D11_enable"||n=="XR_KHR_D3D12_enable")d3d=true;
+                if(n=="XR_KHR_vulkan_enable"||n=="XR_KHR_vulkan_enable2"||
+                   n=="XR_KHR_opengl_enable"||n=="XR_KHR_opengl_es_enable")otherGraphics=true;
+            }
+            if(!d3d||otherGraphics){Log("AUTO/FANCY CROP unavailable: unsupported or mixed graphics binding\n");return;}
+            auto resolve=[&](const char* name,auto& fn) {
+                PFN_xrVoidFunction p=nullptr;
+                if(XR_FAILED(m_xrGetInstanceProcAddr(GetXrInstance(),name,&p))||!p)return false;
+                fn=reinterpret_cast<std::decay_t<decltype(fn)>>(p);return true;
+            };
+            if(!resolve("xrLocateViews",m_fancyLocateFn)){
+                Log("AUTO/FANCY CROP unavailable: no downstream locate function\n");return;
+            }
+            m_autoEligible=true;
+            m_helmetConfig.captureAlphaForFancyCrop=true;
+            resolve("xrGetViewConfigurationProperties",m_autoViewPropsFn);
+            m_fancyEligible=extension&&resolve("xrGetVisibilityMaskKHR",m_fancyMaskFn)&&
+                                            resolve("xrPollEvent",m_fancyPollFn);
+            m_autoCalPath=m_configFilePath;m_autoCalPath+=".auto_calibration.txt";
+            Log("AUTOMATIC HELMET CROP enabled; manual crop values ignored\n");
+            Log(m_fancyEligible?"Fancy Crop irregular visibility mask supported\n":
+                                "Fancy Crop irregular mask unavailable; automatic rectangle remains supported\n");
+        }
+
+        static fancy::Eye eyeGeometry(const XrView& v) {
+            const auto& a=v.pose.position;const auto& b=v.pose.orientation;
+            return {{a.x,a.y,a.z},{b.x,b.y,b.z,b.w}};
+        }
+        static bool validAutoView(const XrView& v) {
+            auto e=eyeGeometry(v);const auto& f=v.fov;
+            return fancy::normalize(e)&&std::max({std::abs(e.p.x),std::abs(e.p.y),std::abs(e.p.z)})<.12&&
+                std::isfinite(f.angleLeft)&&std::isfinite(f.angleRight)&&std::isfinite(f.angleDown)&&std::isfinite(f.angleUp)&&
+                std::max({std::abs(f.angleLeft),std::abs(f.angleRight),std::abs(f.angleUp),std::abs(f.angleDown)})<1.56f&&
+                fancy::valid(tangentRect(f));
+        }
+        static bool sameFov(const XrFovf& a,const XrFovf& b) {
+            constexpr float t=.001f;
+            return std::abs(a.angleLeft-b.angleLeft)<t&&std::abs(a.angleRight-b.angleRight)<t&&
+                   std::abs(a.angleDown-b.angleDown)<t&&std::abs(a.angleUp-b.angleUp)<t;
+        }
+        static bool sameView(const XrView& a,const XrView& b) {
+            if(!validAutoView(a)||!validAutoView(b)||!sameFov(a.fov,b.fov))return false;
+            auto e=eyeGeometry(a),f=eyeGeometry(b);
+            fancy::normalize(e);fancy::normalize(f);
+            double dot=std::abs(e.q.x*f.q.x+e.q.y*f.q.y+e.q.z*f.q.z+e.q.w*f.q.w);
+            const double dx=e.p.x-f.p.x,dy=e.p.y-f.p.y,dz=e.p.z-f.p.z;
+            return dx*dx+dy*dy+dz*dz<.0015*.0015&&dot>std::cos(.003/2);
+        }
+        bool locateHeadEyes(XrSession session,XrTime time,XrSpace space,XrView (&views)[2]) {
+            if(!m_fancyLocateFn||space==XR_NULL_HANDLE)return false;
+            XrViewLocateInfo li{XR_TYPE_VIEW_LOCATE_INFO};
+            li.viewConfigurationType=XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+            li.displayTime=time;li.space=space;
+            XrViewState state{XR_TYPE_VIEW_STATE};uint32_t count=0;
+            constexpr XrViewStateFlags validFlags=XR_VIEW_STATE_POSITION_VALID_BIT|XR_VIEW_STATE_ORIENTATION_VALID_BIT;
+            return XR_SUCCEEDED(m_fancyLocateFn(session,&li,&state,2,&count,views))&&count==2&&
+                   (state.viewStateFlags&validFlags)==validFlags&&validAutoView(views[0])&&validAutoView(views[1]);
+        }
+        XrFovf autoFov(XrFovf raw,unsigned eye) const {
+            if(eye>=2)return raw;
+            auto r=fancy::applyBounds(tangentRect(raw),m_autoBounds[eye]);
+            return {float(std::atan(r.l)),float(std::atan(r.r)),float(std::atan(r.t)),float(std::atan(r.b))};
+        }
+        void rejectAuto(const char* reason) {
+            m_autoRejected=true;m_autoVerified=false;
+            Log(fmt::format("AUTO CROP fallback to native FOV: {}; restart after calibration. Allocated size may remain reduced this session.\n",reason));
+            if(m_fancyActive.load(std::memory_order_relaxed))disarmFancy(reason);
+        }
+        void loadAutoPlan(XrSystemId system,const XrSystemProperties& props) {
+            m_autoReady=m_autoSized=m_autoVerified=m_autoRejected=false;
+            m_autoSystemKey=fmt::format("{} {}",props.systemName,props.vendorId);
+            if(props.graphicsProperties.maxLayerCount<2){
+                Log("AUTO CROP unavailable: compositor layer capacity below two\n");return;
+            }
+            XrViewConfigurationProperties vp{XR_TYPE_VIEW_CONFIGURATION_PROPERTIES};
+            if(!m_autoViewPropsFn||XR_FAILED(m_autoViewPropsFn(GetXrInstance(),system,
+                   XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO,&vp))||!vp.fovMutable){
+                Log("AUTO CROP unavailable: runtime stereo FOV immutable or unknown\n");return;
+            }
+            try {
+                std::ifstream file(m_autoCalPath);
+                std::string magic,runtime,headset;
+                if(!(file>>magic>>std::quoted(runtime)>>std::quoted(headset))||magic!="MLEDOUR_AUTO_1"||
+                    runtime!=m_autoRuntimeKey||headset!=m_autoSystemKey) {
+                    Log("AUTO CROP: first run calibration; restart after driving starts\n");return;
+                }
+                for(auto& v:m_autoViews) {
+                    v={XR_TYPE_VIEW};auto& p=v.pose.position;auto& q=v.pose.orientation;auto& f=v.fov;
+                    if(!(file>>p.x>>p.y>>p.z>>q.x>>q.y>>q.z>>q.w>>f.angleLeft>>f.angleRight>>f.angleDown>>f.angleUp)||
+                        !validAutoView(v)){Log("AUTO CROP: invalid calibration; restart after driving starts\n");return;}
+                }
+                fancy::Rect uv{};fancy::Quad quad{};
+                if(!m_helmetOverlay.prepareAutoCropPng(m_helmetConfig,{dllHome/"helmets",localAppData/"helmets"},uv,quad)){
+                    Log("AUTO CROP: no valid transparent aperture; native FOV retained\n");return;
+                }
+                for(unsigned i=0;i<2;++i) {
+                    if(!fancy::autoBounds(eyeGeometry(m_autoViews[i]),quad,uv,tangentRect(m_autoViews[i].fov),m_autoBounds[i])){
+                        Log("AUTO CROP: unsafe aperture projection; native FOV retained\n");return;
+                    }
+                }
+                m_autoReady=true;
+                Log("AUTO CROP PLAN READY: calibrated per-eye aperture; will request reduced render sizes\n");
+            } catch(...) {m_autoReady=false;Log("AUTO CROP: planning failed; native FOV retained\n");}
+        }
+        void saveAutoCalibration(const XrView (&views)[2]) {
+            if(m_autoRuntimeKey.empty()||m_autoSystemKey.empty()||m_autoCalPath.empty()||
+               !validAutoView(views[0])||!validAutoView(views[1]))return;
+            if(m_autoReady&&sameView(views[0],m_autoViews[0])&&sameView(views[1],m_autoViews[1]))return;
+            try {
+                std::ofstream file(m_autoCalPath,std::ios::trunc);
+                file<<"MLEDOUR_AUTO_1\n"<<std::quoted(m_autoRuntimeKey)<<"\n"<<std::quoted(m_autoSystemKey)<<"\n"<<std::setprecision(10);
+                for(const auto& v:views) {
+                    const auto& p=v.pose.position;const auto& q=v.pose.orientation;const auto& f=v.fov;
+                    file<<p.x<<' '<<p.y<<' '<<p.z<<' '<<q.x<<' '<<q.y<<' '<<q.z<<' '<<q.w<<' '
+                        <<f.angleLeft<<' '<<f.angleRight<<' '<<f.angleDown<<' '<<f.angleUp<<'\n';
+                }
+                file.flush();
+                if(file.good())Log("AUTO CROP CALIBRATION SAVED: restart game for automatic reduced render sizes\n");
+                else Log("AUTO CROP: failed to save calibration\n");
+            } catch(...) {Log("AUTO CROP: failed to save calibration\n");}
+        }
+
+        static XrResult XRAPI_CALL fancyMaskThunk(XrSession session,XrViewConfigurationType type,
+                  uint32_t index,XrVisibilityMaskTypeKHR mt,XrVisibilityMaskKHR* mask) {
+            auto* self=static_cast<OpenXrLayer*>(openxr_api_layer::GetInstance());
+            try { return self->fancyMask(session,type,index,mt,mask); }
+            catch(...) { return XR_ERROR_RUNTIME_FAILURE; }
+        }
+
+        static XrResult XRAPI_CALL fancyPollThunk(XrInstance instance,XrEventDataBuffer* event) {
+            auto* self=static_cast<OpenXrLayer*>(openxr_api_layer::GetInstance());
+            try { return self->fancyPoll(instance,event); }
+            catch(...) { return XR_ERROR_RUNTIME_FAILURE; }
+        }
+
+        // Native query + data query, capped before allocating anything.
+        bool readNativeMask(XrSession session,uint32_t eye,XrVisibilityMaskTypeKHR mt,fancy::Mesh& out) {
+            XrVisibilityMaskKHR m{XR_TYPE_VISIBILITY_MASK_KHR};
+            if(XR_FAILED(m_fancyMaskFn(session,XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO,eye,mt,&m))||
+               m.vertexCountOutput>100000||m.indexCountOutput>300000) return false;
+            if(!m.vertexCountOutput&&!m.indexCountOutput)return true;
+            if(!m.vertexCountOutput||!m.indexCountOutput)return false;
+            std::vector<XrVector2f> vertices(m.vertexCountOutput);
+            out.ix.resize(m.indexCountOutput);
+            m.vertexCapacityInput=uint32_t(vertices.size());m.indexCapacityInput=uint32_t(out.ix.size());
+            m.vertices=vertices.data();m.indices=out.ix.data();
+            if(XR_FAILED(m_fancyMaskFn(session,XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO,eye,mt,&m))||
+               m.vertexCountOutput>vertices.size()||m.indexCountOutput>out.ix.size()) return false;
+            out.ix.resize(m.indexCountOutput);out.v.reserve(m.vertexCountOutput);
+            for(uint32_t i=0;i<m.vertexCountOutput;++i)out.v.push_back({vertices[i].x,vertices[i].y});
+            return fancy::valid(out);
+        }
+
+        XrResult fancyMask(XrSession session,XrViewConfigurationType type,uint32_t eye,
+                           XrVisibilityMaskTypeKHR mt,XrVisibilityMaskKHR* mask) {
+            if(!m_fancyMaskFn)return XR_ERROR_FUNCTION_UNSUPPORTED;
+            if(m_fancyActive.load(std::memory_order_acquire)&&mask&&mask->type==XR_TYPE_VISIBILITY_MASK_KHR&&
+               !mask->next&&type==XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO&&eye<2&&
+               (mt==XR_VISIBILITY_MASK_TYPE_HIDDEN_TRIANGLE_MESH_KHR||mt==XR_VISIBILITY_MASK_TYPE_VISIBLE_TRIANGLE_MESH_KHR)) {
+                std::lock_guard<std::mutex> lock(m_fancyMutex);
+                if(m_fancyActive&&session==m_fancySession&&m_fancyChanged[eye]) {
+                    const auto& mesh=m_fancyMasks[eye][mt==XR_VISIBILITY_MASK_TYPE_HIDDEN_TRIANGLE_MESH_KHR?0:1];
+                    mask->vertexCountOutput=uint32_t(mesh.v.size());mask->indexCountOutput=uint32_t(mesh.ix.size());
+                    if(!mask->vertexCapacityInput&&!mask->indexCapacityInput)return XR_SUCCESS;
+                    if(mask->vertexCapacityInput<mesh.v.size()||mask->indexCapacityInput<mesh.ix.size())
+                        return XR_ERROR_SIZE_INSUFFICIENT;
+                    if(!mask->vertices||!mask->indices)return XR_ERROR_VALIDATION_FAILURE;
+                    for(size_t i=0;i<mesh.v.size();++i)mask->vertices[i]={float(mesh.v[i].x),float(mesh.v[i].y)};
+                    std::copy(mesh.ix.begin(),mesh.ix.end(),mask->indices);
+                    if(!m_fancyDelivered){m_fancyDelivered=true;Log("FANCY CROP MESH DELIVERED; application GPU use not guaranteed\n");}
+                    return XR_SUCCESS;
+                }
+            }
+            // Includes native line-loop queries and unmodified eyes.
+            return m_fancyMaskFn(session,type,eye,mt,mask);
+        }
+
+        XrResult fancyPoll(XrInstance instance,XrEventDataBuffer* event) {
+            if(!m_fancyPollFn)return XR_ERROR_FUNCTION_UNSUPPORTED;
+            XrResult result=m_fancyPollFn(instance,event);
+            if(!event)return result;
+            std::lock_guard<std::mutex> lock(m_fancyMutex);
+            if(result==XR_SUCCESS&&event->type==XR_TYPE_EVENT_DATA_VISIBILITY_MASK_CHANGED_KHR) {
+                auto* e=reinterpret_cast<const XrEventDataVisibilityMaskChangedKHR*>(event);
+                if(e->session==m_fancySession&&m_fancyActive)disarmFancyLocked("native visibility mask changed");
+            }
+            if(result==XR_SUCCESS&&event->type==XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) {
+                auto* e=reinterpret_cast<const XrEventDataSessionStateChanged*>(event);
+                if(e->session==m_fancySession&&m_fancyActive&&
+                   (e->state==XR_SESSION_STATE_STOPPING||e->state==XR_SESSION_STATE_LOSS_PENDING||
+                    e->state==XR_SESSION_STATE_EXITING))disarmFancyLocked("session ending");
+            }
+            // Preserve native events; synthetic refreshes only while queue is empty.
+            if(result!=XR_EVENT_UNAVAILABLE||!m_fancyPending)return result;
+            unsigned eye=(m_fancyPending&1)?0:1;
+            m_fancyPending&=~(1u<<eye);
+            XrEventDataVisibilityMaskChangedKHR change{XR_TYPE_EVENT_DATA_VISIBILITY_MASK_CHANGED_KHR};
+            change.session=m_fancySession;change.viewConfigurationType=XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;change.viewIndex=eye;
+            std::memset(event,0,sizeof(*event));std::memcpy(event,&change,sizeof(change));
+            return XR_SUCCESS;
+        }
+
+        void disarmFancyLocked(const char* reason) {
+            if(!m_fancyActive)return;
+            m_fancyActive=false;m_fancyAttempted=true;m_fancyPending=3;
+            Log(fmt::format("Fancy Crop disabled: {}; refreshing native masks. Restart if the game caches a mask.\n",reason));
+        }
+        void disarmFancy(const char* reason) {
+            std::lock_guard<std::mutex> lock(m_fancyMutex);disarmFancyLocked(reason);
+        }
+        static fancy::Rect tangentRect(XrFovf f) {
+            return {std::tan(double(f.angleLeft)),std::tan(double(f.angleRight)),
+                    std::tan(double(f.angleDown)),std::tan(double(f.angleUp))};
+        }
+        void prepareFancy(XrSession session,const XrFrameEndInfo* frame,const XrCompositionLayerBaseHeader* helmet) {
+            // One attempt after the first successful, opaque stereo projection
+            // with the actual submitted flat quad. No steady-state locate,
+            // alpha scan, allocations, GPU probe or extra composition layer.
+            if(!helmet||helmet->type!=XR_TYPE_COMPOSITION_LAYER_QUAD||
+               frame->environmentBlendMode!=XR_ENVIRONMENT_BLEND_MODE_OPAQUE)return;
+            bool stereo=false;
+            for(uint32_t i=0;frame->layers&&i<frame->layerCount;++i) {
+                const auto* layer=frame->layers[i];
+                if(layer&&layer->type==XR_TYPE_COMPOSITION_LAYER_PROJECTION&&
+                   reinterpret_cast<const XrCompositionLayerProjection*>(layer)->viewCount==2)stereo=true;
+            }
+            if(!stereo)return;
+
+            std::lock_guard<std::mutex> lock(m_fancyMutex);
+            if(session!=m_fancySession||m_fancyAttempted)return;
+            const auto* tiles=m_helmetOverlay.getOpaqueTiles();
+            if(!tiles){m_fancyAttempted=true;return;}
+            const auto* quad=reinterpret_cast<const XrCompositionLayerQuad*>(helmet);
+            XrView views[2]={{XR_TYPE_VIEW},{XR_TYPE_VIEW}};
+            if(!locateHeadEyes(session,frame->displayTime,quad->space,views))return;
+            m_fancyAttempted=true;
+            saveAutoCalibration(views);
+            if(!m_fancyEligible)return;
+            // The actual rectangle is the calibrated one only if it has
+            // been verified and applied upstream; otherwise start from raw.
+            const bool useAuto=m_autoReady&&m_autoSized&&m_autoVerified&&!m_autoRejected;
+            try {
+                fancy::Quad q{quad->pose.position.x,quad->pose.position.y,quad->pose.position.z,quad->size.width,quad->size.height};
+                for(unsigned eye=0;eye<2;++eye) {
+                    const auto& v=views[eye];const auto& pos=v.pose.position;const auto& rot=v.pose.orientation;
+                    fancy::Eye e{{pos.x,pos.y,pos.z},{rot.x,rot.y,rot.z,rot.w}};
+                    auto raw=tangentRect(v.fov);
+                    auto cropped=useAuto?fancy::applyBounds(raw,m_autoBounds[eye]):raw;
+                    if(!fancy::valid(raw)||!fancy::valid(cropped))continue;
+                    auto plan=fancy::build(e,q,*tiles,cropped);
+                    if(plan.hidden.empty()||plan.hiddenFraction<=0||plan.hiddenFraction>=.95)continue;
+                    fancy::Mesh hidden,visible;
+                    if(!readNativeMask(session,eye,XR_VISIBILITY_MASK_TYPE_HIDDEN_TRIANGLE_MESH_KHR,hidden)||
+                       !readNativeMask(session,eye,XR_VISIBILITY_MASK_TYPE_VISIBLE_TRIANGLE_MESH_KHR,visible))continue;
+                    if(visible.ix.empty()) {
+                        if(!hidden.ix.empty())continue;
+                        visible=fancy::rectangle(raw);
+                    }
+                    auto extra=fancy::intersect(visible,plan.hidden);
+                    auto kept=fancy::intersect(visible,plan.visible);
+                    if(extra.ix.empty()||kept.ix.empty()||!fancy::valid(kept)||!fancy::append(hidden,extra))continue;
+                    m_fancyMasks[eye][0]=std::move(hidden);m_fancyMasks[eye][1]=std::move(kept);
+                    m_fancyRawFov[eye]=v.fov;m_fancyChanged[eye]=true;m_fancyPending|=1u<<eye;
+                    Log(fmt::format("Fancy Crop eye {}: {:.2f} percent additional retained-rectangle area (geometric potential)\n",eye,plan.hiddenFraction*100));
+                }
+                if(m_fancyPending) {
+                    // Record both raw FOVs even where only one eye gained hidden area.
+                    m_fancyRawFov={views[0].fov,views[1].fov};
+                    m_fancyDelivered=false;
+                    m_fancyActive.store(true,std::memory_order_release);
+                    Log("FANCY CROP READY: requesting visibility mask refresh\n");
+                } else Log("Fancy Crop: no safe additional triangle mask; native masks unchanged\n");
+            } catch(...) {
+                m_fancyPending=0;m_fancyChanged={};m_fancyMasks={};
+                Log("Fancy Crop: planning failed; native masks unchanged\n");
+            }
+        }
+
+        bool m_autoEligible=false,m_autoReady=false,m_autoSized=false,m_autoVerified=false,m_autoRejected=false;
+        std::filesystem::path m_autoCalPath;
+        std::string m_autoRuntimeKey,m_autoSystemKey;
+        PFN_xrGetViewConfigurationProperties m_autoViewPropsFn=nullptr;
+        std::array<XrView,2> m_autoViews{};
+        std::array<fancy::Rect,2> m_autoBounds{};
+        bool m_fancyEligible=false;
+        std::atomic<bool> m_fancyAttempted{false},m_fancyActive{false};
+        std::mutex m_fancyMutex;
+        XrSession m_fancySession=XR_NULL_HANDLE;
+        PFN_xrGetVisibilityMaskKHR m_fancyMaskFn=nullptr;
+        PFN_xrPollEvent m_fancyPollFn=nullptr;
+        PFN_xrLocateViews m_fancyLocateFn=nullptr;
+        std::array<XrFovf,2> m_fancyRawFov{};
+        std::array<bool,2> m_fancyChanged{};
+        std::array<std::array<fancy::Mesh,2>,2> m_fancyMasks{};
+        uint32_t m_fancyPending=0;
+        bool m_fancyDelivered=false;
+
         bool isSystemHandled(XrSystemId systemId) const {
             return systemId == m_systemId;
         }
@@ -1144,3 +1561,4 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
     }
     return TRUE;
 }
+

@@ -171,6 +171,7 @@ underscores — `Le Mans Ultimate` → `le_mans_ultimate_settings.json`,
   "crop_left_right_percent": 0,
   "crop_right_left_percent": 0,
   "live_edit": false,
+  "fancy_crop": false,
   "helmet_overlay": {
     "enabled": true,
     "image": "helmet-F1_medium.png",
@@ -235,6 +236,77 @@ Bottom line: leaving `live_edit` on is fine for day-to-day driving
 if you want the option to tweak mid-session. Flip it to `false` for
 benchmarking, replays, or any session where you've already settled
 on your numbers and don't want any extra threads in the process.
+
+## Automatic helmet crop (Fancy Crop, experimental)
+
+Set all six manual crop values to zero and enable `fancy_crop`.
+This single switch calculates a **per-eye automatic rectangular crop from
+the transparent aperture of the actual helmet PNG**, scales the recommended
+render sizes, then adds a conservative irregular visibility mask when the
+application supports it. In automatic mode the manual crop percentages
+are ignored. The original manual mode is unchanged when Fancy Crop is off.
+Near-opaque exported alpha values 248 through 254 are snapped to 255
+only in the in-memory automatic-mode texture, before measuring or uploading
+it. This prevents tiny transparency errors across solid padding from
+defeating crop detection. Alpha 0 through 247 and all RGB values are retained;
+the original image file is unchanged. Existing installed helmet PNGs are
+preserved on installer upgrades.
+
+
+In the existing per-game JSON, use:
+
+```json
+"crop_left_percent": 0,
+"crop_right_percent": 0,
+"crop_left_right_percent": 0,
+"crop_right_left_percent": 0,
+"crop_top_percent": 0,
+"crop_bottom_percent": 0,
+"fancy_crop": true,
+"live_edit": false
+```
+
+Keep the flat helmet enabled (`helmet_overlay.enabled: true`,
+`stereo_enabled: false`). There is still only one static helmet quad,
+with no lighting or additional graphics layers.
+
+**First run:** start the game in VR and allow an actual stereo frame
+with the helmet to be presented. This records the true per-eye poses
+and raw FOV in a separate app calibration file. Close and restart the
+game. Allocation recommendations are needed before valid eye poses
+are available, so the first run cannot safely auto-size them.
+
+**Subsequent runs:** the layer loads the runtime-specific calibration,
+uses the actual PNG's alpha aperture to plan before swapchain enumeration,
+and preloads that same PNG for the original static texture upload. The
+frustum is only narrowed once the head-relative poses and FOV have been
+verified. A small margin preserves filtered visor edges and minor pose
+variation. Pixels outside the intended helmet aperture are not treated as
+part of the visible scene, even where the flat quad ends. This is deliberate.
+Changing PNG, distance, angular size or offset is recalculated automatically
+on restart, without manual crop percentages. Change IPD/runtime/headset:
+recalibrate and restart if the log requests it. If calibration mismatches,
+the layer falls back to the native FOV; a smaller startup render allocation
+may persist until restart.
+
+Auto sizing is for native mutable primary stereo with the supported
+D3D11/D3D12 binding. No force-enabled extension or game-specific hook.
+The rectangle does **not** require `XR_KHR_visibility_mask`; the irregular
+extra mask does. If the game ignores its visibility mask, the rectangular
+savings still apply if it honors OpenXR recommended dimensions and FOV.
+Games that allocate independently may not reduce render target sizes.
+
+Do not combine with other FOV-modifying layers. Test with VectorXR and
+Helmet3D disabled. Restart when changing geometry or switching the feature.
+Look for `AUTO CROP CALIBRATION SAVED`, then on the next session
+`AUTO CROP PLAN READY`, `AUTO CROP eye ... recommended ...` and
+`AUTO CROP ACTIVE`. Irregular mask logs remain `FANCY CROP READY`
+and `FANCY CROP MESH DELIVERED`. No log alone proves GPU timing savings.
+
+The original static swapchain and FOV cache are retained. Normal-sized
+composition-layer arrays use a stack buffer, and a decoded PNG is reused
+for one-time alpha analysis/premultiplied upload. No per-frame alpha scan,
+lighting probe or draw call is added.
 
 ## Helmet overlay
 
@@ -335,3 +407,4 @@ by Matthieu Bucchianeri (`mbucchia`).
 
 Build instructions, CI workflow, code signing details, and layer
 internals are in [docs/DEVELOPMENT.md](./docs/DEVELOPMENT.md).
+
