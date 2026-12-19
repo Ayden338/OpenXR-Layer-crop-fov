@@ -66,6 +66,7 @@ namespace openxr_api_layer {
         "fancy_crop                Experimental; true automatically crops the\n"
         "                          flat PNG visor and recommended render sizes.\n"
         "                          Manual crop percentages are ignored in auto mode.\n"
+        "                          Alpha 248-254 is treated as solid in memory.\n"
         "                          First run captures eye calibration; restart.\n"
         "                          Additional irregular mask if app supports it.\n"
         "                          Requires live_edit=false, stereo_enabled=false.\n"

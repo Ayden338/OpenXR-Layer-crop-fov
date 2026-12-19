@@ -226,6 +226,11 @@ namespace openxr_api_layer {
             return true;
         }
 
+        void normalizeAutoAlpha(uint8_t* rgba,int w,int h) {
+            const auto changed=fancy::normalizeNearOpaque(rgba,w,h);
+            if(changed)Log(fmt::format("AUTO CROP: normalized {} near-opaque texels (alpha 248..254)\n",changed));
+        }
+
     } // namespace
 
     bool HelmetOverlay::prepareAutoCropPng(const HelmetOverlayConfig& config,
@@ -242,7 +247,10 @@ namespace openxr_api_layer {
         if(!loadPngRgba8(m_impl->preparedPath,&pixels,&w,&h))return false;
         m_impl->preparedPixels.reset(pixels);
         m_impl->preparedWidth=w;m_impl->preparedHeight=h;
+        normalizeAutoAlpha(pixels,w,h);
         if(!m_impl->preparedTiles.build(pixels,w,h)||!m_impl->preparedTiles.aperture(aperture))return false;
+        Log(fmt::format("AUTO CROP aperture UV: left={:.4f}, right={:.4f}, top={:.4f}, bottom={:.4f}\n",
+                        aperture.l,aperture.r,aperture.b,aperture.t));
         constexpr float pi=3.14159265358979323846f;
         float halfFov=config.horizontal_fov_deg*.5f*pi/180.f;
         float width=2.f*config.distance_m*std::tan(halfFov);
@@ -503,6 +511,7 @@ namespace openxr_api_layer {
         // Reuse the decoded PNG to obtain alpha coverage with no second decode.
         if (config.captureAlphaForFancyCrop && !m_impl->opaqueTiles.ready()) {
             try {
+                normalizeAutoAlpha(pngPixels.p,pngW,pngH);
                 if (!m_impl->opaqueTiles.build(pngPixels.p,pngW,pngH))
                     Log("Fancy Crop: alpha coverage unavailable; using normal crop\n");
             } catch (...) {

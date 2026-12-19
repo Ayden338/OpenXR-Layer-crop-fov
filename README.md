@@ -245,6 +245,13 @@ the transparent aperture of the actual helmet PNG**, scales the recommended
 render sizes, then adds a conservative irregular visibility mask when the
 application supports it. In automatic mode the manual crop percentages
 are ignored. The original manual mode is unchanged when Fancy Crop is off.
+Near-opaque exported alpha values 248 through 254 are snapped to 255
+only in the in-memory automatic-mode texture, before measuring or uploading
+it. This prevents tiny transparency errors across solid padding from
+defeating crop detection. Alpha 0 through 247 and all RGB values are retained;
+the original image file is unchanged. Existing installed helmet PNGs are
+preserved on installer upgrades.
+
 
 In the existing per-game JSON, use:
 

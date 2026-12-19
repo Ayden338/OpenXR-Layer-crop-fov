@@ -21,6 +21,23 @@ struct Quad { double x, y, z, width, height; };
 struct Mesh { std::vector<Point> v; std::vector<uint32_t> ix; };
 struct Plan { std::vector<Rect> hidden, visible; double hiddenFraction = 0; };
 
+// Alpha exported by a lossy image conversion can be 252/253 rather
+// than 255 across what is visually solid padding. In automatic mode only,
+// snap the final eight alpha levels to genuinely opaque in the decoded
+// texture itself. This keeps both the crop test and compositor consistent,
+// while preserving all meaningful transparency and leaving files untouched.
+inline uint64_t normalizeNearOpaque(uint8_t* rgba,int width,int height) {
+    if(!rgba||width<=0||height<=0||width>16384||height>16384||
+       uint64_t(width)*height>64ull*1024*1024)return 0;
+    const size_t count=size_t(width)*height;
+    uint64_t changed=0;
+    for(size_t i=0;i<count;++i) {
+        auto& a=rgba[4*i+3];
+        if(a>=248&&a<255){a=255;++changed;}
+    }
+    return changed;
+}
+
 // One prefix sum of non-opaque 8x8 blocks, not a full image-sized
 // integral image. False negatives are deliberate: alpha == 255 only.
 class OpaqueTiles {

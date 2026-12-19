@@ -121,3 +121,37 @@ TEST_CASE("Automatic crop follows the full transparent aperture per calibrated e
     std::fill(png.begin(),png.end(),255);
     REQUIRE(tiles.build(png.data(),W,H)); CHECK_FALSE(tiles.aperture(uv));
 }
+
+TEST_CASE("Automatic crop repairs near-opaque exports but retains real visor transparency") {
+    auto png=helmet();
+    // Model an exported WebP with a solid shell at 252/253 and all
+    // eight near-opaque levels, including transparent antialiasing.
+    for(size_t i=0;i<png.size()/4;++i) {
+        if(png[4*i+3]==255) png[4*i+3]=uint8_t(248+i%7);
+        png[4*i]=71;png[4*i+1]=92;png[4*i+2]=114;
+    }
+    png[(87*W+120)*4+3]=247;
+    auto original=png;
+    OpaqueTiles tiles;Rect uv{};
+    REQUIRE(tiles.build(png.data(),W,H));
+    REQUIRE(tiles.aperture(uv));CHECK(uv.b==0);CHECK(uv.t==1);
+    CHECK(normalizeNearOpaque(png.data(),W,H)>0);
+    CHECK(normalizeNearOpaque(png.data(),W,H)==0);
+    CHECK(normalizeNearOpaque(nullptr,W,H)==0);
+    for(size_t i=0;i<png.size()/4;++i) {
+        REQUIRE(png[4*i]==original[4*i]);
+        REQUIRE(png[4*i+1]==original[4*i+1]);
+        REQUIRE(png[4*i+2]==original[4*i+2]);
+        const auto a=original[4*i+3];
+        REQUIRE(png[4*i+3]==(a>=248?255:a));
+    }
+    REQUIRE(tiles.build(png.data(),W,H));REQUIRE(tiles.aperture(uv));
+    CHECK(uv.b>0.25);CHECK(uv.t<0.75);
+    CHECK(uv.b<87.0/H);CHECK(uv.t>168.0/H);
+    CHECK(tiles.covers(.10,.12,.10,.12));
+    CHECK_FALSE(tiles.covers(.47,.53,.47,.53));
+    Rect norm{};REQUIRE(autoBounds({{0,0,0},{0,0,0,1}},
+        {0,0,-.25,.7,.7},uv,{-1,1,-1,1},norm));
+    CHECK(norm.t-norm.b<.60);
+    CHECK(autoExtent(4590,norm.t-norm.b)<2754);
+}

@@ -27,6 +27,7 @@ live_edit                 true reloads this file every frame so you
 fancy_crop                Experimental; true automatically crops the
                           flat PNG visor and recommended render sizes.
                           Manual crop percentages are ignored in auto mode.
+                          Alpha 248-254 is treated as solid in memory.
                           First run captures eye calibration; restart.
                           Additional irregular mask if app supports it.
                           Requires live_edit=false, stereo_enabled=false.
